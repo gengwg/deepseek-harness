@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-12-17-auto-review-user-interaction.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-12-17-auto-review-user-interaction.md
+/agent-note-interaction-only-tools-bypass-auto-review:
+  en: a2aff8069e77b1cc
+  zh: d0171b01862484a5
+/agent-note-interaction-only-tools-bypass-auto-review/problem:
+  en: 16231fd17f1d2be8
+  zh: 5c65252a18aac576
+/agent-note-interaction-only-tools-bypass-auto-review/decision:
+  en: 4c64a42b46fe7750
+  zh: 0a87a92a5c3f6c3e
+/agent-note-interaction-only-tools-bypass-auto-review/alternatives-considered:
+  en: 9f7b8fe348dced63
+  zh: 0d4249de2d01c2c4
+/agent-note-interaction-only-tools-bypass-auto-review/consequences:
+  en: 5fd4d50e5dc00317
+  zh: e3c6b38d77ed29f9

@@ -68,6 +68,12 @@ export interface ToolDefinition extends ToolSchema {
    */
   timeoutMs?: number
   /**
+   * Declare that execution only elicits user input and has no independent side
+   * effects. Host policy may inspect this metadata; schema projection never
+   * sends it to the model.
+   */
+  readonly userInteraction?: true
+  /**
    * Pure synchronous classifier for overlap with sibling tool calls. Only
    * `true` opts in; omission, exceptions, non-`true` returns, and invalid
    * `defineTool` arguments are exclusive. This metadata is never model-visible.

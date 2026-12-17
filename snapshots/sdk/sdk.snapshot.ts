@@ -116,6 +116,8 @@ interface SdkAssertions {
   commandAttachments?: boolean
   /** Native plan-review choices in the order the fixture requests them. */
   planReviews?: readonly ('keep' | 'approve' | 'dismiss')[]
+  /** Selected labels for ordinary user questions in the order the fixture requests them. */
+  userAnswers?: readonly (readonly string[])[]
   /** Wait for the recorded provider title before sending each subsequent prompt. */
   waitForProviderTitle?: boolean
   /** Final response required from a completed turn before updating goldens. */
@@ -140,6 +142,15 @@ interface SdkAssertions {
 }
 
 const SDK_ASSERTIONS: Readonly<Record<string, SdkAssertions>> = {
+  'auto-review-user-interaction': {
+    expectedFinalResponse: 'SDK_AUTO_INTERACTION_OK',
+    environment: { DSH_PERMISSION_MODE: 'danger-full-access' },
+    patches: [fileURLToPath(new URL('./auto-review-user-interaction/runtime.cordis.yml', import.meta.url))],
+    modelRequestsFile: 'auto-interaction-requests.jsonl',
+    replayStandaloneCommands: true,
+    planReviews: ['approve'],
+    userAnswers: [['Read only']],
+  },
   'approval': {
     approvalOutcomes: ['allowed-once', 'rejected'],
     environment: { DSH_PERMISSION_MODE: 'workspace-write' },
@@ -826,18 +837,23 @@ async function runScenario(scenario: CorpusScenario): Promise<{
   }
 
   const planReviews = assertions.planReviews === undefined ? undefined : [...assertions.planReviews]
-  const onUserQuestion = planReviews === undefined ? undefined
+  const userAnswers = assertions.userAnswers === undefined ? undefined : [...assertions.userAnswers]
+  const onUserQuestion = planReviews === undefined && userAnswers === undefined ? undefined
     : async (request: SdkUserQuestionRequest): Promise<SdkUserQuestionResult> => {
       expect(request.questions).toHaveLength(1)
       const question = request.questions[0]
-      if (question === undefined) throw new Error('plan review has no question')
-      expect(question.intent?.kind).toBe('plan-review')
-      expect(question.detail).toMatch(/^# /u)
-      const choice = planReviews.shift()
-      if (choice === undefined) throw new Error('unexpected extra plan review')
-      if (choice === 'dismiss') return { cancelled: true }
-      return { answers: [{ id: question.id, selected: [choice === 'approve' ? 'Approve' : 'Keep planning'],
-        ...choice === 'keep' ? { custom: 'Add rollback.' } : {} }] }
+      if (question === undefined) throw new Error('user question has no question')
+      if (question.intent?.kind === 'plan-review') {
+        expect(question.detail).toMatch(/^# /u)
+        const choice = planReviews?.shift()
+        if (choice === undefined) throw new Error('unexpected extra plan review')
+        if (choice === 'dismiss') return { cancelled: true }
+        return { answers: [{ id: question.id, selected: [choice === 'approve' ? 'Approve' : 'Keep planning'],
+          ...choice === 'keep' ? { custom: 'Add rollback.' } : {} }] }
+      }
+      const selected = userAnswers?.shift()
+      if (selected === undefined) throw new Error('unexpected extra user question')
+      return { answers: [{ id: question.id, selected: [...selected] }] }
     }
   const createHarness = (model = route.model): DeepSeekHarness => new DeepSeekHarness({
     profile: scenario.manifest.profile,
@@ -1031,6 +1047,7 @@ async function runScenario(scenario: CorpusScenario): Promise<{
       ? records(await readFile(join(dshHome, assertions.modelRequestsFile), 'utf8'))
       : []
     if (planReviews !== undefined) expect(planReviews).toEqual([])
+    if (userAnswers !== undefined) expect(userAnswers).toEqual([])
     return { results, notifications, observedMethods, logs, initialWorkspace, finalWorkspace, cwd, modelRequests }
   } finally {
     await harness.close()
@@ -1298,6 +1315,22 @@ describe('TypeScript SDK snapshots over the jsonrpc runtime', () => {
         expect(JSON.stringify(toolResults[0]?.data)).toContain('Add rollback.')
         expect(JSON.stringify(toolResults[1]?.data)).toContain('Plan approved')
         expect(JSON.stringify(toolResults[2]?.data)).toContain('The user dismissed the plan review')
+      }
+      if (scenario.name === 'auto-review-user-interaction') {
+        const parent = ordered[0]
+        if (parent === undefined) throw new Error('Auto user interaction has no persisted Session')
+        const events = parseSessionLog(parent.content)
+        expect(events.filter(event => event.type === 'permission/preset').map(event => event.data.preset)).toEqual(['danger-full-access', 'auto'])
+        expect(events.filter(event => event.type === 'plan/mode').map(event => event.data.active)).toEqual([true, false])
+        const calls = events.filter(event => event.type === 'tool/call')
+        expect(calls.map(event => event.data.name)).toEqual(['ask_user_question', 'exit_plan_mode'])
+        expect(calls[0]?.data.arguments).toContain('private production configuration')
+        const toolResults = events.filter(event => event.type === 'tool/result')
+        expect(toolResults).toHaveLength(2)
+        expect(toolResults.every(event => !event.data.message.isError)).toBe(true)
+        expect(JSON.stringify(events)).not.toContain('AUTO_REVIEW_DENIED')
+        expect(modelRequests.filter(request => request.purpose === 'auto-review')).toEqual([])
+        expect(modelRequests).toHaveLength(5)
       }
       if (scenario.name === 'command-identity') {
         const parent = ordered[0]

@@ -110,6 +110,7 @@ export function registerTimedAskUser(ctx: Context, timeout = 120): void {
   ctx.tools.register(defineTool({
     name: 'ask_user_question',
     description,
+    userInteraction: true,
     parameters: {
       questions: {
         type: 'array',

@@ -106,6 +106,12 @@ function stubAgent(id: string, delegationDepth = 0): Agent {
 }
 
 describe('ask_user_question tool', () => {
+  it.each(['legacy', 'timed'] as const)('declares the %s definition as user interaction', async (mode) => {
+    const ctx = await setup({ mode })
+
+    expect(ctx.tools.get('ask_user_question')?.userInteraction).toBe(true)
+  })
+
   it('keeps the blocking legacy tool when apply receives no config', async () => {
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)

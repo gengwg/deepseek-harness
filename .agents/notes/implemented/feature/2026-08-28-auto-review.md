@@ -14,6 +14,8 @@ Full access lets useful project work proceed without repeated approvals, but it 
 
 Every native call and started PTC `tools.*` inner call receives one review before its body. The outer `run_code` transport and direct Node effects in a PTC program remain outside this guarantee. There are no tool-name exemptions, cached grants, retries, configurable policy, or second authorization check; [the user-approval fallback decision](2026-09-24-auto-review-user-approval-fallback.md) owns what follows a denial. A repeated call receives a fresh review.
 
+The [interaction-only exception](../bug-fix/2026-12-17-auto-review-user-interaction.md) partially supersedes this paragraph's no-exemption rule for an actual resolved definition's host-only `userInteraction: true`; it preserves the remaining review and downstream-policy semantics.
+
 ### Effects and authority
 
 The fixed policy follows the allow/soft-deny/hard-deny distinction and classifies the action's actual effects, not its name or claimed intention:

@@ -817,6 +817,12 @@ describe('exit_plan_mode', () => {
     expect(parameters.required).toEqual(['plan'])
   })
 
+  it('declares plan review as user interaction', async () => {
+    const ctx = await setup()
+
+    expect(ctx.tools.get(EXIT_PLAN_MODE)?.userInteraction).toBe(true)
+  })
+
   it('rejects an agent-less call', async () => {
     const ctx = await setup()
     const result = await callExit(ctx, undefined)

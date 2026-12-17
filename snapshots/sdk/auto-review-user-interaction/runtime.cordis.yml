@@ -1,0 +1,12 @@
+# Auto is enabled by the scenario environment; only its reviewer is scripted.
+- insert:
+    - id: auto-review
+      name: '@deepseek-ai/dsh-experimental-auto-review'
+    - id: auto-review-interaction-reviewer
+      name: './reviewer.mjs'
+      config:
+        path: !!js dshHomePath('auto-interaction-requests.jsonl')
+    - id: auto-interaction-request-capture
+      name: '../manual-compact/capture-requests.mjs'
+      config:
+        path: !!js dshHomePath('auto-interaction-requests.jsonl')

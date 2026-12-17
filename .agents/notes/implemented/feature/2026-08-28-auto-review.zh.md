@@ -14,6 +14,8 @@ Full access 让有用的项目工作无需反复审批即可继续，但也允�
 
 每个原生调用与已开始的 PTC `tools.*` inner call 都在 body 前接受一次审查。外层 `run_code` transport 与 PTC 程序内直接 Node 效果不在保证范围内。不提供按工具名豁免、缓存 grant、重试、可配置策略或第二授权检查；拒绝之后的行为由[用户审批兜底决策](2026-09-24-auto-review-user-approval-fallback.zh.md)负责。重复调用也重新审查。
 
+[仅用于交互的例外](../bug-fix/2026-12-17-auto-review-user-interaction.zh.md)部分取代本段禁止豁免的规则：实际解析出的定义可带有仅供 Host 使用的 `userInteraction: true`；其余评审与后续策略语义保持不变。
+
 ### 效果与权威
 
 固定策略遵循 allow／soft-deny／hard-deny 区分，按动作实际效果分类，不按名称或声称意图分类：

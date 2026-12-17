@@ -1,7 +1,9 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
 import {
+  defineTool,
   JsonSchemaError,
   parameterSchemaSpecToJsonSchema,
+  projectToolSchema,
   valueSchemaSpecToJsonSchema,
   type InferArgs,
   type InferValue,
@@ -9,6 +11,25 @@ import {
   type ValueSchemaSpec,
 } from '../src/index.ts'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+
+describe('defineTool', () => {
+  it('retains user-interaction metadata without projecting it to the model', () => {
+    const definition = defineTool({
+      name: 'ask',
+      description: 'Ask the user.',
+      parameters: {},
+      userInteraction: true,
+      output: {
+        schema: { type: 'null' },
+        render: () => [{ type: 'text', text: 'asked' }],
+      },
+      execute: () => Promise.resolve(null),
+    })
+
+    expect(definition.userInteraction).toBe(true)
+    expect(projectToolSchema(definition, true)).not.toHaveProperty('userInteraction')
+  })
+})
 
 describe('the unified author schema DSL', () => {
   it('compiles every value root and the author-only json node', () => {

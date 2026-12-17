@@ -1,9 +1,11 @@
 /**
  * LLM-backed authorization gate for the current-session-only Auto permission
- * preset. Every native call and every started PTC inner call is reviewed once
- * before its body; the outer `run_code` transport is deliberately excluded.
- * Under the `ask` approval policy a reviewer denial asks the user; under
- * `never` it is final.
+ * preset. Eligible native calls and started PTC inner calls are reviewed once
+ * before their bodies unless the resolved definition declares host-only
+ * `userInteraction`; those calls delegate directly to downstream policy and
+ * their own user interaction. The outer `run_code` transport is deliberately
+ * excluded. Under the `ask` approval policy a reviewer denial asks the user;
+ * under `never` it is final.
  *
  * @module @deepseek-ai/dsh-experimental-auto-review
  */
@@ -748,6 +750,9 @@ export function apply(ctx: Context): void {
       }
       if (!accepting || lifecycle.signal.aborted) {
         return { kind: 'cancel' }
+      }
+      if (ctx.tools.executable(exec.name, exec.agent, exec.toolSet)?.userInteraction === true) {
+        return next()
       }
 
       const completed = Promise.withResolvers<void>()

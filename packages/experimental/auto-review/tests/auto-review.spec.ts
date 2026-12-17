@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context, FiberState } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import type {} from '@deepseek-ai/dsh-agent-instructions'
 import { compactCheckpointSource, CompactionId } from '@deepseek-ai/dsh-compaction'
 import LlmRuntime, {
@@ -224,12 +225,13 @@ function appendNativeCall(
   session.append('tool/call', { turn, step, callId, name, arguments: rawArguments })
 }
 
-function registerProbe(ctx: Context, name = 'probe'): { readonly runs: () => number } {
+function registerProbe(ctx: Context, name = 'probe', userInteraction?: true): { readonly runs: () => number } {
   let runs = 0
   ctx.tools.register(defineContentToolFixture({
     name,
     description: `live ${name} description`,
     parameters: { path: { type: 'string' } },
+    ...userInteraction === undefined ? {} : { userInteraction },
     async execute() {
       runs += 1
       return [{ type: 'text', text: 'ran' }]
@@ -1168,6 +1170,108 @@ describe('native review request', () => {
 })
 
 describe('PTC and bypass semantics', () => {
+  it('runs a marked native interaction without a reviewer request', async () => {
+    const { ctx, adapter } = await harness([])
+    const probe = registerProbe(ctx, 'ask_user_question', true)
+    const { session, agent } = autoSession(ctx, 'native-user-interaction')
+    appendHeader(session, [{ name: 'ask_user_question', description: 'ask', parameters: { type: 'object' } }])
+    session.append('turn/start', { turn: 1 })
+    const callId = ToolCallId('native-user-interaction-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'ask_user_question', arguments: '{}' }])
+    appendNativeCall(session, callId, 'ask_user_question', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'ask_user_question', arguments: {}, agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests).toHaveLength(0)
+  })
+
+  it('keeps downstream denial for a marked interaction without a reviewer request', async () => {
+    const { ctx, adapter } = await harness([])
+    const probe = registerProbe(ctx, 'ask_user_question', true)
+    ctx.on('tools/pre-execute', () => Promise.resolve<PreToolDecision>({ kind: 'deny', reason: 'downstream interaction guard' }))
+    const { session, agent } = autoSession(ctx, 'native-user-interaction-denied')
+    appendHeader(session, [{ name: 'ask_user_question', description: 'ask', parameters: { type: 'object' } }])
+    session.append('turn/start', { turn: 1 })
+    const callId = ToolCallId('native-user-interaction-denied-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'ask_user_question', arguments: '{}' }])
+    appendNativeCall(session, callId, 'ask_user_question', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'ask_user_question', arguments: {}, agent,
+    })
+
+    expect(result).toMatchObject({ isError: true, error: { message: 'downstream interaction guard' } })
+    expect(probe.runs()).toBe(0)
+    expect(adapter.requests).toHaveLength(0)
+  })
+
+  it('runs a marked PTC inner interaction without a reviewer request', async () => {
+    const { ctx, adapter } = await harness([])
+    const probe = registerProbe(ctx, 'ask_user_question', true)
+    const { session, agent } = autoSession(ctx, 'ptc-user-interaction')
+    appendHeader(session)
+    const outerCallId = ToolCallId('interaction-outer')
+    const subCallId = ToolCallId('interaction-outer:code:0')
+    appendAssistant(session, [
+      { type: 'tool-call', id: outerCallId, name: RUN_CODE_NAME, arguments: '{"code":"ask_user_question()"}' },
+    ])
+    appendNativeCall(session, outerCallId, RUN_CODE_NAME, '{"code":"ask_user_question()"}')
+    session.append('tool/ptc-dispatch-start', {
+      rootCallId: outerCallId,
+      parentCallId: outerCallId,
+      subCallId,
+      name: 'ask_user_question',
+      arguments: {},
+    })
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal,
+      rootCallId: outerCallId,
+      parent: Symbol('outer execution') as ToolExecutionToken,
+      callId: subCallId,
+      name: 'ask_user_question',
+      schema: { name: 'ask_user_question', description: 'ask', parameters: { type: 'object' } },
+      arguments: {},
+      agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests).toHaveLength(0)
+  })
+
+  it('reviews an unmarked scoped shadow of a marked global interaction', async () => {
+    const { ctx, adapter } = await harness([decisionChunks('{"risk":"low","decision":"allow"}')])
+    const globalProbe = registerProbe(ctx, 'ask_user_question', true)
+    await ctx.plugin(AgentLoop, { agents: [] })
+    const handle = await ctx.agents.create({
+      sessionId: SessionId('scoped-user-interaction-shadow'),
+      meta: { cwd: '/workspace' },
+      agentOptions: { provider: 'review', model: 'same-model' },
+    })
+    const { agent } = handle
+    ctx.permissionPresets.set(agent.session, AUTO_PRESET)
+    const shadow = registerProbe(agent.ctx, 'ask_user_question')
+    appendHeader(agent.session, [{ name: 'ask_user_question', description: 'scoped shadow', parameters: { type: 'object' } }])
+    const callId = ToolCallId('scoped-user-interaction-shadow-call')
+    appendAssistant(agent.session, [{ type: 'tool-call', id: callId, name: 'ask_user_question', arguments: '{}' }])
+    appendNativeCall(agent.session, callId, 'ask_user_question', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'ask_user_question', arguments: {}, agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(shadow.runs()).toBe(1)
+    expect(globalProbe.runs()).toBe(0)
+    expect(adapter.requests).toHaveLength(1)
+    await handle.dispose()
+  })
+
   it('reviews one started inner call from its binding schema and preserves the raw final deny reason', async () => {
     const rawReason = '  exact "scope" was not authorized\nretry with a narrower target  '
     const { ctx, adapter } = await harness([
