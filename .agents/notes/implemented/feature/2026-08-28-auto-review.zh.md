@@ -47,7 +47,7 @@ Integration 只使用最新 `request/header.config` 的 provider／model 与 shi
 
 reviewer 从 Session 的完整动作历史构建历史与待审调用：授权是符合 `REVIEW_POLICY` 来源规则的那个更早调用，而重复或冲突的身份必须在整份日志的任何位置都可见，而不是只在近期窗口内可见，因此 Session 投影与有界读取都无法支撑该判定。这次读取使用已废弃的同步 `snapshotEvents()`，并带有行级 `typescript/no-deprecated` 豁免。
 
-主 agent 的 V3 `system/message` 节点、assistant 正文／reasoning 与 tool results 全部排除。当前调用必须属于 `step/start` 记录的开放 step；缺少 step 归属时拒绝执行。该调用只作为最后一条消息出现；尚未开始的 sibling 没有历史调用事实。原生 schema 来自最新 request header。PTC 在 binding 构造时捕获冻结 schema，经由调度器传入 `ToolExecution`；描述与参数 schema 不进入开始／结算事件或 Session／SDK wire。动作事实缺失、不一致或有歧义时拒绝调用，不查询 live registry。超窗请求直接拒绝，不做摘要、截断、额外 compaction 或设置小型输出 token 预算。
+主 agent 的 V3 `system/message` 节点、assistant 正文／reasoning 与通用工具结果全部排除。[仅用于交互的决策](../bug-fix/2026-12-17-auto-review-user-interaction.zh.md)增加一个窄例外：按模式、步骤内调用身份、root 和参数，把完整回答配对到 Auto 实际观察过的 `userInteraction` 执行，再依据原始问题和选项校验。原生结果、按 `subCallId` 配对的 PTC 结算，以及 pending timed 调用的规范化延迟回复，只有唯一且完整时才成为 `user-instruction`。Pending、跳过、失败、格式错误、重复、孤立、歧义、无效和未标记 shadow 的输出仍无权威。当前调用必须属于 `step/start` 记录的开放 step；缺少 step 归属时拒绝执行。该调用只作为最后一条消息出现；尚未开始的 sibling 没有历史调用事实。原生 schema 来自最新 request header。PTC 在 binding 构造时捕获冻结 schema，经由调度器传入 `ToolExecution`；描述与参数 schema 不进入开始／结算事件或 Session／SDK wire。动作事实缺失、不一致或有歧义时拒绝调用，不查询 live registry。超窗请求直接拒绝，不做摘要、截断、额外 compaction 或设置小型输出 token 预算。
 
 ### 结果与取消
 

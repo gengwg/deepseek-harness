@@ -28,4 +28,6 @@ Auto 与生命周期资格检查后，pre-execute listener 使用调用名称、
 
 仅用于交互的调用不消耗 reviewer 请求，不会仅因其问题或计划提及敏感工作而产生 `AUTO_REVIEW_DENIED`。受信任 Host 代码中的错误声明会让实际效果绕过评审，因此只有没有独立副作用的工具可以携带此标记。工具 schema 及其快照伴随文件保持不变。
 
-核心测试固定声明保留与 schema 省略。包测试固定全部三个声明。Auto 测试覆盖零 reviewer 请求的原生与 PTC 执行、后续拒绝、未标记 scoped shadow，以及既有无 scope 和外层 transport 路径。无密钥 `auto-review-user-interaction` SDK 快照在会拒绝任何评审的脚本 reviewer 下回答私有生产读取问题并批准计划，同时断言没有 reviewer 请求或 Auto 拒绝。
+Auto 记住这些执行，只把经过校验的完整回答提升为 `user-instruction`。原生与 timed 窗口内结果使用步骤内调用 id；PTC 结算使用 `subCallId`；延迟 timed 回复还要求 pending 结果、匹配的来源与 payload id，以及规范化的问题。通用结果、pending 或跳过的回答、无效选择、重复、孤立、歧义和未标记 shadow 输出仍无权威。不新增 Session 事件或持久化类型。
+
+核心测试固定声明保留与 schema 省略。包测试固定全部三个声明。Auto 测试覆盖零 reviewer 请求的原生与 PTC 执行、后续拒绝、未标记 scoped shadow，以及既有无 scope 和外层 transport 路径。无密钥 `auto-review-user-interaction` SDK 快照在会拒绝任何评审的脚本 reviewer 下回答私有生产读取问题并批准计划，同时断言没有 reviewer 请求或 Auto 拒绝。`auto-review-user-answer-authority` 快照证明经过校验的回答授权后续 medium 风险 approvedBuilds 重试并执行 fixture body。

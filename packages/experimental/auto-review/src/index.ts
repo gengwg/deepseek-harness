@@ -28,7 +28,7 @@ import {
   type MessageSource,
   type RequestMessage,
   type StreamChunk,
-  type ToolCallId,
+  ToolCallId,
   type ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
@@ -100,6 +100,20 @@ interface HistoricalUserMessage {
 
 type CallMode = 'native' | 'ptc-inner'
 
+interface RememberedInteraction {
+  readonly mode: CallMode
+  readonly callId: ToolCallId
+  readonly rootCallId: ToolCallId
+  readonly argumentsJson: string
+}
+
+interface InteractionQuestion {
+  readonly id: string
+  readonly options: readonly string[]
+  readonly multiSelect: boolean
+  readonly canonical: Readonly<Record<string, unknown>>
+}
+
 interface HistoricalToolCall {
   readonly kind: 'tool-call'
   readonly role: 'fact'
@@ -137,7 +151,10 @@ interface ReviewSnapshot {
 }
 
 type NativeCallEvent = Extract<SessionEvent, { type: 'tool/call' }>
+type NativeResultEvent = Extract<SessionEvent, { type: 'tool/result' }>
 type PtcStartEvent = Extract<SessionEvent, { type: 'tool/ptc-dispatch-start' }>
+type PtcResultEvent = Extract<SessionEvent, { type: 'tool/ptc-dispatch' }>
+type UserMessageEvent = Extract<SessionEvent, { type: 'user/message' }>
 
 interface StepIdentity {
   readonly turn: number
@@ -170,6 +187,102 @@ function parseLoggedArguments(raw: string): unknown {
   } catch {
     return raw
   }
+}
+
+/** Read and validate the question vocabulary needed to recognize complete answers. */
+function interactionQuestions(value: unknown): readonly InteractionQuestion[] | undefined {
+  if (!isRecord(value) || !Array.isArray(value['questions']) || value['questions'].length === 0) return undefined
+  const questions: InteractionQuestion[] = []
+  for (const candidate of value['questions']) {
+    if (!isRecord(candidate) || typeof candidate['id'] !== 'string' || typeof candidate['question'] !== 'string') return undefined
+    const rawOptions = candidate['options'] ?? []
+    if (!Array.isArray(rawOptions)) return undefined
+    const options: string[] = []
+    const canonicalOptions: Record<string, unknown>[] = []
+    for (const option of rawOptions) {
+      if (!isRecord(option) || typeof option['label'] !== 'string') return undefined
+      options.push(option['label'])
+      canonicalOptions.push({
+        label: option['label'],
+        ...option['description'] === undefined ? {} : { description: option['description'] },
+      })
+    }
+    const multiSelect = candidate['multi_select'] ?? false
+    if (typeof multiSelect !== 'boolean') return undefined
+    const canonical: Record<string, unknown> = { id: candidate['id'], question: candidate['question'] }
+    if (candidate['header'] !== undefined) {
+      if (typeof candidate['header'] !== 'string') return undefined
+      canonical['header'] = candidate['header']
+    }
+    if (candidate['options'] !== undefined) {
+      canonical['options'] = canonicalOptions
+    }
+    if (candidate['multi_select'] !== undefined) canonical['multiSelect'] = multiSelect
+    questions.push({ id: candidate['id'], options, multiSelect, canonical })
+  }
+  return questions
+}
+
+/** Validate one complete, non-skipped answer batch against the executed questions. */
+function validAnswers(value: unknown, questions: readonly InteractionQuestion[]): boolean {
+  if (!Array.isArray(value)) return false
+  const answers = value
+  if (answers.length !== questions.length) return false
+  const answered = new Set<string>()
+  for (const answer of answers) {
+    if (!isRecord(answer) || typeof answer['id'] !== 'string' || answered.has(answer['id'])) return false
+    if (Object.keys(answer).some(key => key !== 'id' && key !== 'selected' && key !== 'custom')) return false
+    const question = questions.find(item => item.id === answer['id'])
+    if (question === undefined || !Array.isArray(answer['selected'])) return false
+    const selected = answer['selected']
+    if (!selected.every(label => typeof label === 'string' && question.options.includes(label))) return false
+    if (new Set(selected).size !== selected.length || !question.multiSelect && selected.length > 1) return false
+    const custom = answer['custom']
+    if (custom !== undefined && (typeof custom !== 'string' || custom.trim() === '')) return false
+    if (selected.length === 0 && custom === undefined) return false
+    if (!question.multiSelect && selected.length > 0 && custom !== undefined) return false
+    answered.add(question.id)
+  }
+  return answered.size === questions.length
+}
+
+/** Parse one result's single JSON text block, returning undefined for other content. */
+function parseContentJson(content: readonly ContentBlock[]): unknown {
+  if (content.length !== 1 || content[0]?.type !== 'text') return undefined
+  try {
+    const value: unknown = JSON.parse(content[0].text)
+    return value
+  } catch {
+    return undefined
+  }
+}
+
+/** Whether one successful Native or PTC result is a complete answer to the executed questions. */
+function completeAnswer(content: readonly ContentBlock[], questions: readonly InteractionQuestion[]): boolean {
+  const value = parseContentJson(content)
+  return isRecord(value) && Object.keys(value).length === 1 && validAnswers(value['answers'], questions)
+}
+
+/** Whether a result records the timed question's pending foreground window. */
+function pendingAnswer(content: readonly ContentBlock[], callId: ToolCallId): boolean {
+  const value = parseContentJson(content)
+  return isRecord(value) && Object.keys(value).length === 3
+    && value['pending'] === true && value['callId'] === callId && typeof value['message'] === 'string'
+}
+
+/** Validate a late reply's source-linked payload and its complete answer batch. */
+function completeLateAnswer(
+  content: readonly ContentBlock[],
+  questions: readonly InteractionQuestion[],
+  callId: ToolCallId,
+): boolean {
+  const value = parseContentJson(content)
+  return isRecord(value) && Object.keys(value).length === 5
+    && value['kind'] === 'answer_to_pending_question'
+    && value['tool'] === 'ask_user_question'
+    && value['callId'] === callId
+    && sameJson(value['questions'], questions.map(question => question.canonical))
+    && validAnswers(value['answers'], questions)
 }
 
 /** Compare two lossless-JSON values without retaining aliases. */
@@ -225,6 +338,14 @@ function isDirectParentInstruction(source: MessageSource, parentSession: string 
   return parentSession !== undefined
     && source.kind === 'agent-message'
     && (source as { readonly senderSessionId?: unknown }).senderSessionId === parentSession
+}
+
+/** Validate and extract a persisted late-reply call id without importing its owning package. */
+function userQuestionReplyCallId(source: MessageSource): ToolCallId | undefined {
+  const candidate = source as { kind: string; callId?: unknown; outcome?: unknown }
+  return candidate.kind === 'user-question-reply' && typeof candidate.callId === 'string' && candidate.outcome === 'answered'
+    ? ToolCallId(candidate.callId)
+    : undefined
 }
 
 interface CreationPrompts {
@@ -398,6 +519,7 @@ function shownSchemaKey(mode: CallMode, scopedKey: string): string {
  * @param exec - immutable pending execution.
  * @param cwd - the Session's current working directory.
  * @param shown - schemas earlier reviews of this Session showed.
+ * @param remembered - interaction executions observed by this Auto integration.
  * @returns the exact route, environment, and history ending with the pending call.
  */
 function snapshotAutoReview(
@@ -405,6 +527,7 @@ function snapshotAutoReview(
   exec: ToolExecution,
   cwd: string,
   shown: ReadonlyMap<string, HistoricalToolSchema>,
+  remembered: readonly RememberedInteraction[],
 ): ReviewSnapshot {
   const { session } = agent
   // The reviewer's risk inputs are the whole action history: earlier native calls
@@ -431,18 +554,112 @@ function snapshotAutoReview(
   }
   const startsByParent = new Map<string, ScopedPtcStart[]>()
   const startsBySubCall = new Map<string, ScopedPtcStart>()
+  const startsByRawSubCall = new Map<ToolCallId, ScopedPtcStart[]>()
   for (const start of starts) {
     const subCallKey = scopedCallKey(start.step, start.event.data.subCallId)
     if (startsBySubCall.has(subCallKey)) {
       throw new Error('auto-review: a PTC call identity is ambiguous in the session log')
     }
     startsBySubCall.set(subCallKey, start)
+    const rawBucket = startsByRawSubCall.get(start.event.data.subCallId)
+    if (rawBucket === undefined) startsByRawSubCall.set(start.event.data.subCallId, [start])
+    else rawBucket.push(start)
     const parentKey = scopedCallKey(start.step, start.event.data.parentCallId)
     const bucket = startsByParent.get(parentKey)
     if (bucket === undefined) startsByParent.set(parentKey, [start])
     else bucket.push(start)
   }
 
+  const interactionQuestionsByKey = new Map<string, readonly InteractionQuestion[]>()
+  const interactionCallIdsByKey = new Map<string, ToolCallId>()
+  const nativeMatches = new Map<RememberedInteraction, NativeCallEvent[]>()
+  for (const call of nativeCalls) {
+    const argumentsJson = json(parseLoggedArguments(call.data.arguments))
+    const matches = remembered.filter(interaction => interaction.mode === 'native'
+      && interaction.callId === call.data.callId
+      && interaction.rootCallId === call.data.callId
+      && interaction.argumentsJson === argumentsJson)
+    const [match] = matches
+    if (matches.length !== 1 || match === undefined) continue
+    const bucket = nativeMatches.get(match)
+    if (bucket === undefined) nativeMatches.set(match, [call])
+    else bucket.push(call)
+  }
+  for (const [, calls] of nativeMatches) {
+    const [call] = calls
+    if (calls.length !== 1 || call === undefined) continue
+    const key = scopedCallKey(stepIdentity(call.data), call.data.callId)
+    const questions = interactionQuestions(parseLoggedArguments(call.data.arguments))
+    if (questions !== undefined) {
+      interactionQuestionsByKey.set(key, questions)
+      interactionCallIdsByKey.set(key, call.data.callId)
+    }
+  }
+  for (const start of starts) {
+    const key = scopedCallKey(start.step, start.event.data.subCallId)
+    const matches = remembered.filter(interaction => interaction.mode === 'ptc-inner'
+      && interaction.callId === start.event.data.subCallId
+      && interaction.rootCallId === start.event.data.rootCallId
+      && interaction.argumentsJson === json(start.event.data.arguments))
+    if (matches.length !== 1) continue
+    const questions = interactionQuestions(start.event.data.arguments)
+    if (questions !== undefined) {
+      interactionQuestionsByKey.set(key, questions)
+      interactionCallIdsByKey.set(key, start.event.data.subCallId)
+    }
+  }
+  const nativeResultsByKey = new Map<string, NativeResultEvent[]>()
+  for (const event of events) {
+    if (event.type !== 'tool/result') continue
+    const key = scopedCallKey(stepIdentity(event.data), event.data.message.toolCallId)
+    const bucket = nativeResultsByKey.get(key)
+    if (bucket === undefined) nativeResultsByKey.set(key, [event])
+    else bucket.push(event)
+  }
+  const ptcResultsByKey = new Map<string, PtcResultEvent[]>()
+  for (const event of events) {
+    if (event.type !== 'tool/ptc-dispatch') continue
+    const candidates = (startsByRawSubCall.get(event.data.subCallId) ?? []).filter(start =>
+      start.event.data.rootCallId === event.data.rootCallId && start.event.data.parentCallId === event.data.parentCallId
+      && start.event.data.name === event.data.name && sameJson(start.event.data.arguments, event.data.arguments))
+    const [candidate] = candidates
+    if (candidates.length !== 1 || candidate === undefined) continue
+    const key = scopedCallKey(candidate.step, event.data.subCallId)
+    const bucket = ptcResultsByKey.get(key)
+    if (bucket === undefined) ptcResultsByKey.set(key, [event])
+    else bucket.push(event)
+  }
+  const pendingInteractionKeys = new Set<string>()
+  for (const [key, results] of nativeResultsByKey) {
+    const callId = interactionCallIdsByKey.get(key)
+    const [result] = results
+    if (callId !== undefined && results.length === 1 && result !== undefined && !result.data.message.isError
+      && pendingAnswer(result.data.message.content, callId)) {
+      pendingInteractionKeys.add(key)
+    }
+  }
+  for (const [key, results] of ptcResultsByKey) {
+    const callId = interactionCallIdsByKey.get(key)
+    const [result] = results
+    if (callId !== undefined && results.length === 1 && result !== undefined && !result.data.isError
+      && pendingAnswer(result.data.content, callId)) {
+      pendingInteractionKeys.add(key)
+    }
+  }
+  const lateRepliesByKey = new Map<string, UserMessageEvent[]>()
+  for (const event of events) {
+    if (event.type !== 'user/message') continue
+    const source = event.data.source
+    const replyCallId = userQuestionReplyCallId(source)
+    if (replyCallId === undefined) continue
+    const matches = [...interactionCallIdsByKey].filter(([, callId]) => callId === replyCallId)
+    const [match] = matches
+    if (matches.length !== 1 || match === undefined) continue
+    const key = match[0]
+    const bucket = lateRepliesByKey.get(key)
+    if (bucket === undefined) lateRepliesByKey.set(key, [event])
+    else bucket.push(event)
+  }
   if (currentStep === undefined) {
     throw new Error('auto-review: the pending call has no open step in the session log')
   }
@@ -480,7 +697,44 @@ function snapshotAutoReview(
     // Surface nodes are event indexes produced by this Session's validated fold.
     // oxlint-disable-next-line typescript/no-non-null-assertion
     const event = events[seq]!
+    if (event.type === 'tool/result') {
+      const key = scopedCallKey(stepIdentity(event.data), event.data.message.toolCallId)
+      const questions = interactionQuestionsByKey.get(key)
+      const results = nativeResultsByKey.get(key)
+      if (questions !== undefined && results?.length === 1 && results[0] === event
+        && !event.data.message.isError && completeAnswer(event.data.message.content, questions)) {
+        history.push({
+          kind: 'user-message',
+          role: 'user-instruction',
+          source: event.data.message.source,
+          content: event.data.message.content,
+        })
+      }
+      continue
+    }
     if (event.type === 'user/message') {
+      const source = event.data.source
+      const replyCallId = userQuestionReplyCallId(source)
+      if (replyCallId !== undefined) {
+        const matches = [...interactionCallIdsByKey].filter(([, callId]) => callId === replyCallId)
+        const [match] = matches
+        if (matches.length === 1 && match !== undefined) {
+          const key = match[0]
+          const questions = interactionQuestionsByKey.get(key)
+          const replies = lateRepliesByKey.get(key)
+          if (questions !== undefined && replies?.length === 1 && replies[0] === event
+            && pendingInteractionKeys.has(key)
+            && completeLateAnswer(event.data.content, questions, replyCallId)) {
+            history.push({
+              kind: 'user-message',
+              role: 'user-instruction',
+              source: event.data.source,
+              content: event.data.content,
+            })
+            continue
+          }
+        }
+      }
       if (event.data.source.kind === 'tool') continue
       if (isProjectInstruction(event.data.source)) {
         const content = event.data.content
@@ -544,6 +798,18 @@ function snapshotAutoReview(
         if (start === currentPtcStart) continue
         const subCallKey = scopedCallKey(start.step, start.event.data.subCallId)
         pushCall('ptc-inner', shownSchemaKey('ptc-inner', subCallKey), start.event.data.name, json(start.event.data.arguments))
+        const questions = interactionQuestionsByKey.get(subCallKey)
+        const results = ptcResultsByKey.get(subCallKey)
+        const result = results?.[0]
+        if (questions !== undefined && results?.length === 1 && result !== undefined && !result.data.isError
+          && completeAnswer(result.data.content, questions)) {
+          history.push({
+            kind: 'user-message',
+            role: 'user-instruction',
+            source: { kind: 'tool', callId: start.event.data.subCallId },
+            content: result.data.content,
+          })
+        }
       }
       if (isCurrentRoot) passedCurrentRoot = true
     }
@@ -675,9 +941,10 @@ async function classifyRisk(
   exec: ToolExecution,
   signal: AbortSignal,
   shown: ShownSchemas,
+  remembered: readonly RememberedInteraction[],
 ): Promise<AutoReviewDecision> {
   const cwd = await ctx.workingDirectory.ensure(agent, signal)
-  const snapshot = snapshotAutoReview(agent, exec, cwd, shown)
+  const snapshot = snapshotAutoReview(agent, exec, cwd, shown, remembered)
   shown.set(snapshot.pending.key, snapshot.pending.schema)
   // This review prompt is sent only through ctx.llm.stream and never enters a Session log.
   // The Session id also supplies provider routing and request-extension identity.
@@ -737,6 +1004,7 @@ export function apply(ctx: Context): void {
   let accepting = true
   const active = new Set<Promise<void>>()
   const shownBySession = new WeakMap<Session, ShownSchemas>()
+  const interactionsBySession = new WeakMap<Session, RememberedInteraction[]>()
   const lifecycle = new AbortController()
 
   ctx.effect(function* () {
@@ -752,6 +1020,14 @@ export function apply(ctx: Context): void {
         return { kind: 'cancel' }
       }
       if (ctx.tools.executable(exec.name, exec.agent, exec.toolSet)?.userInteraction === true) {
+        const remembered = interactionsBySession.get(agent.session) ?? []
+        remembered.push({
+          mode: exec.parent === undefined ? 'native' : 'ptc-inner',
+          callId: exec.callId,
+          rootCallId: exec.rootCallId,
+          argumentsJson: json(exec.arguments),
+        })
+        interactionsBySession.set(agent.session, remembered)
         return next()
       }
 
@@ -764,7 +1040,7 @@ export function apply(ctx: Context): void {
           shown = new Map()
           shownBySession.set(agent.session, shown)
         }
-        const review = await classifyRisk(ctx, agent, exec, signal, shown).then(
+        const review = await classifyRisk(ctx, agent, exec, signal, shown, interactionsBySession.get(agent.session) ?? []).then(
           decision => ({ ok: true as const, decision }),
           (error: unknown) => ({ ok: false as const, error }),
         )

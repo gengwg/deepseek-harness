@@ -1,0 +1,19 @@
+- id: tool-plugin-manager
+  disabled: true
+- id: plugin-manager
+  disabled: true
+- insert:
+    - id: auto-review
+      name: '@deepseek-ai/dsh-experimental-auto-review'
+    - id: auto-answer-authority-reviewer
+      name: './reviewer.mjs'
+      config:
+        path: !!js dshHomePath('auto-answer-authority-requests.jsonl')
+    - id: auto-answer-request-capture
+      name: '../manual-compact/capture-requests.mjs'
+      config:
+        path: !!js dshHomePath('auto-answer-authority-requests.jsonl')
+    - id: fixture-plugin-manager
+      name: './plugin-manager.mjs'
+      config:
+        path: !!js dshHomePath('auto-answer-authority-requests.jsonl')

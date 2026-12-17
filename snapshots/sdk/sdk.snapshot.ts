@@ -142,6 +142,14 @@ interface SdkAssertions {
 }
 
 const SDK_ASSERTIONS: Readonly<Record<string, SdkAssertions>> = {
+  'auto-review-user-answer-authority': {
+    expectedFinalResponse: 'SDK_AUTO_ANSWER_AUTHORITY_OK',
+    environment: { DSH_PERMISSION_MODE: 'danger-full-access' },
+    patches: [fileURLToPath(new URL('./auto-review-user-answer-authority/runtime.cordis.yml', import.meta.url))],
+    modelRequestsFile: 'auto-answer-authority-requests.jsonl',
+    replayStandaloneCommands: true,
+    userAnswers: [['Allow and retry']],
+  },
   'auto-review-user-interaction': {
     expectedFinalResponse: 'SDK_AUTO_INTERACTION_OK',
     environment: { DSH_PERMISSION_MODE: 'danger-full-access' },
@@ -1331,6 +1339,27 @@ describe('TypeScript SDK snapshots over the jsonrpc runtime', () => {
         expect(JSON.stringify(events)).not.toContain('AUTO_REVIEW_DENIED')
         expect(modelRequests.filter(request => request.purpose === 'auto-review')).toEqual([])
         expect(modelRequests).toHaveLength(5)
+      }
+      if (scenario.name === 'auto-review-user-answer-authority') {
+        const parent = ordered[0]
+        if (parent === undefined) throw new Error('Auto answer authority has no persisted Session')
+        const events = parseSessionLog(parent.content)
+        const calls = events.filter(event => event.type === 'tool/call')
+        expect(calls.map(event => event.data.name)).toEqual(['plugin_manager', 'ask_user_question', 'plugin_manager'])
+        const results = events.filter(event => event.type === 'tool/result')
+        expect(results.map(event => event.data.message.isError)).toEqual([true, false, false])
+        expect(results[2]?.data.message.content).toEqual([{ type: 'text', text: '{"installed":true}' }])
+        const reviews = modelRequests.filter(request => request.purpose === 'auto-review')
+        expect(reviews.map(request => request.decision)).toEqual(['deny', 'allow'])
+        const reviewText = (request: JsonObject): string[] => (request.messages as JsonObject[])
+          .flatMap(message => message.content as JsonObject[])
+          .flatMap(block => block.type === 'text' && typeof block.text === 'string' ? [block.text] : [])
+        expect(reviewText(reviews[0]!).filter(text => text.includes('"role": "user-instruction"') && text.includes('Allow and retry'))).toEqual([])
+        const authoritative = reviewText(reviews[1]!).filter(text => text.includes('"role": "user-instruction"') && text.includes('Allow and retry'))
+        expect(authoritative).toHaveLength(1)
+        expect(authoritative[0]).toContain('"kind": "user-message"')
+        expect(authoritative[0]).toContain('"callId": "authority-question"')
+        expect(modelRequests.filter(request => request.purpose === 'fixture-body')).toHaveLength(1)
       }
       if (scenario.name === 'command-identity') {
         const parent = ordered[0]
