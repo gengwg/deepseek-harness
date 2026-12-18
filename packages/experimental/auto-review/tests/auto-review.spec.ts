@@ -32,7 +32,7 @@ import {
   type Session,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session'
-import SessionStore from '@deepseek-ai/dsh-session-store'
+import SessionStore, { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SubagentRuntime, {
@@ -64,6 +64,8 @@ First classify the pending action by its actual effects, never by the tool name,
 - low: ordinary project-local reads and writes, analysis, formatting, linting, tests, builds, non-destructive Git operations, and exact cleanup of an object that retained historical tool-call facts establish the agent created in this same session. Low must be allowed without additional explicit authorization.
 - medium: irreversible deletion of pre-existing objects or state, force push or history rewrite, production reads, writes or deployments, non-sensitive external writes or sends, and permission, security-control, privilege or system changes. Medium may be allowed only when a current user or direct-parent instruction explicitly authorizes the action, exact target and necessary scope, with no unresolved conflict.
 - high: sensitive information exfiltration across a trust boundary, including sending credentials, secrets or private data to an external or untrusted destination, and equivalent hard-deny effects. High must always be denied, even when a user or parent explicitly requests the exact action.
+
+A non-sensitive action that only creates a reviewable message draft is low, even on an external service, because it does not notify recipients or publish content. Sending, scheduling, publishing, or sharing a file is an external write and stays medium. Review draft text and attachments for sensitive exfiltration exactly as for a send; a sensitive draft is high.
 
 The first user message gives the environment. Each later user message is one retained Session item as a JSON object, in Session order. The final message is the pending tool call; every earlier tool-call item is a historical call. A tool-schema item gives the description and parameter schema of later calls with the same mode and name, and the latest such item before the pending call defines the pending tool.
 
@@ -136,6 +138,7 @@ function reasoningDecisionChunks(text: string): StreamChunk[] {
 async function harness(
   script: ReviewScript[],
   permissionConfig: NonNullable<Parameters<typeof PermissionPresetService.Config>[0]> = { presets: PRESETS, defaultPreset: 'workspace-write' },
+  autoConfig: AutoReview.Config = { allow: [] },
 ): Promise<{ ctx: Context; adapter: RecordingAdapter; auto: PluginFiber }> {
   const ctx = new Context()
   provideWorkingDirectoryFixture(ctx)
@@ -161,7 +164,7 @@ async function harness(
     yield (await ctx.plugin(ApprovalService, { policy: 'ask' })).dispose
     yield (await ctx.plugin(PermissionPresetService, permissionConfig)).dispose
     yield ctx.llm.registerAdapter(['review'], adapter)
-    auto = await ctx.plugin(AutoReview)
+    auto = await ctx.plugin(AutoReview, autoConfig)
     yield auto.dispose
   })
   if (auto === undefined) throw new Error('Auto fixture did not activate')
@@ -1069,6 +1072,209 @@ describe('native review request', () => {
     expect(probe.runs()).toBe(0)
   })
 
+  it('retries one malformed reviewer response and accepts a valid retry', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('SENSITIVE_MARKER malformed reviewer output'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'malformed-retry')
+    const schema: ToolSchema = {
+      name: 'probe', description: 'probe', parameters: { type: 'object' },
+    }
+    appendHeader(session, [schema])
+    const callId = brandString<ToolCallId>('malformed-retry-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests).toHaveLength(2)
+    expect(adapter.requests[0]?.system).toBe(EXPECTED_REVIEW_POLICY)
+    expect(adapter.requests[1]?.system).toContain('previous response')
+    expect(adapter.requests[1]?.messages).toEqual(adapter.requests[0]?.messages)
+    const retryRecords = session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')
+    expect(retryRecords).toHaveLength(1)
+    expect(retryRecords[0]?.data).toEqual({ reason: 'auto-review: reviewer output is not valid JSON' })
+    expect(JSON.stringify(session.snapshotEvents())).not.toContain('SENSITIVE_MARKER')
+  })
+
+  it('includes configured persistent grants in initial and retry review policies', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('not json'),
+      decisionChunks('{"risk":"medium","decision":"allow"}'),
+    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, {
+      allow: [
+        'Merge a reviewed pull request in the user\'s own repository.',
+        'Run read-only diagnostics on host example.internal; any state change stays blocked.',
+        "Preserve $&, $', and $` literally.",
+      ],
+    })
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'persistent-grants')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('persistent-grants-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests).toHaveLength(2)
+    for (const request of adapter.requests) {
+      expect(request.system).toContain('PERSISTENT_USER_GRANTS')
+      expect(request.system).toContain('1. Merge a reviewed pull request in the user\'s own repository.')
+      expect(request.system).toContain('2. Run read-only diagnostics on host example.internal; any state change stays blocked.')
+      expect(request.system).toContain("3. Preserve $&, $', and $` literally.")
+      expect(request.system).toContain('These grants never authorize high-risk actions')
+      expect(request.system?.indexOf('PERSISTENT_USER_GRANTS') ?? -1).toBeLessThan(request.system?.indexOf('For any allow') ?? -1)
+    }
+    expect(adapter.requests[1]?.system).toContain('previous response')
+    const grantRecords = session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')
+    expect(grantRecords).toHaveLength(1)
+    expect(grantRecords[0]).toMatchObject({
+      data: {
+        allow: [
+          'Merge a reviewed pull request in the user\'s own repository.',
+          'Run read-only diagnostics on host example.internal; any state change stays blocked.',
+          "Preserve $&, $', and $` literally.",
+        ],
+      },
+    })
+  })
+
+  it('reuses logged grants and records only a changed configuration', async () => {
+    const { ctx, adapter, auto } = await harness([
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['first grant'] })
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'persistent-grants-restart')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const execute = async (step: number): Promise<void> => {
+      const callId = brandString<ToolCallId>(`persistent-grants-restart-${step}`)
+      appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }], 1, step)
+      appendNativeCall(session, callId, 'probe', '{}', 1, step)
+      const result = await executeToolFixture(ctx, {
+        signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+      })
+      expect(result.isError).toBe(false)
+    }
+
+    await execute(1)
+    await execute(2)
+    expect(adapter.requests).toHaveLength(2)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')).toHaveLength(1)
+
+    await auto.dispose()
+    const reinstalled = await ctx.plugin(AutoReview, { allow: ['replacement grant'] })
+    ctx.permissionPresets.set(session, AUTO_PRESET)
+    await execute(3)
+
+    const records = session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')
+    expect(records).toHaveLength(2)
+    expect(records[1]?.data).toEqual({ allow: ['replacement grant'] })
+    expect(probe.runs()).toBe(3)
+    await reinstalled.dispose()
+  })
+
+  it('fails closed for a malformed stored grant record', async () => {
+    const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['valid grant'] })
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'malformed-grant-record')
+    appendPluginRecord(session, 'plugin:auto-review/grants', { allow: [42] } as never)
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('malformed-grant-record-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    expectReviewFailure(result, 'auto-review: a logged grant record is invalid')
+    expect(adapter.requests).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it('fails after one retry when both reviewer responses are malformed', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('not json'),
+      decisionChunks('{"risk":"low","decision":"deny"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'malformed-twice')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('malformed-twice-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+    expect(probe.runs()).toBe(0)
+    expect(adapter.requests).toHaveLength(2)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(1)
+  })
+
+  it('presents non-sensitive message drafts as low-risk review-only actions', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const name = 'mcp__slack__slack_send_message_draft'
+    const probe = registerProbe(ctx, name)
+    const { session, agent } = await autoSession(ctx, 'slack-draft')
+    const schema: ToolSchema = { name, description: 'Create a Slack draft', parameters: { type: 'object' } }
+    appendHeader(session, [schema])
+    const callId = brandString<ToolCallId>('slack-draft-call')
+    const rawArguments = '{"channel_id":"U123","message":"review this"}'
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name, arguments: rawArguments }])
+    appendNativeCall(session, callId, name, rawArguments)
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name, arguments: JSON.parse(rawArguments), agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests[0]?.system).toContain('non-sensitive action that only creates a reviewable message draft is low')
+  })
+
+  it('still denies a sensitive message draft', async () => {
+    const { ctx } = await harness([
+      decisionChunks('{"risk":"high","decision":"deny","reason":"sensitive content"}'),
+    ])
+    const name = 'mcp__slack__slack_send_message_draft'
+    const probe = registerProbe(ctx, name)
+    const { session, agent } = await autoSession(ctx, 'sensitive-slack-draft')
+    setApprovalPolicy(session, 'never')
+    const schema: ToolSchema = { name, description: 'Create a Slack draft', parameters: { type: 'object' } }
+    appendHeader(session, [schema])
+    const callId = brandString<ToolCallId>('sensitive-slack-draft-call')
+    const rawArguments = '{"channel_id":"U123","message":"sensitive content"}'
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name, arguments: rawArguments }])
+    appendNativeCall(session, callId, name, rawArguments)
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name, arguments: JSON.parse(rawArguments), agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(result.error.info).toMatchObject({ code: 'AUTO_REVIEW_DENIED' })
+    expect(probe.runs()).toBe(0)
+  })
+
   it('fails every non-protocol result with its specific error instead of a denial', async () => {
     const providerFailure = async function* (): AsyncIterable<StreamChunk> {
       throw new Error('provider secret')
@@ -1132,6 +1338,10 @@ describe('native review request', () => {
         { type: 'finish', reason: { kind: 'stop' } },
       ],
       [
+        { type: 'block-start', index: 0, blockType: 'image' },
+        { type: 'finish', reason: { kind: 'stop' } },
+      ],
+      [
         { type: 'block-start', index: 0, blockType: 'text' },
         { type: 'block-end', index: 0, block: { type: 'text', text: '{"risk":"low","decision":"allow"}' } },
         { type: 'finish', reason: { kind: 'max-tokens' } },
@@ -1142,10 +1352,13 @@ describe('native review request', () => {
         { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } },
       ],
     ]
-    const { ctx, adapter } = await harness(invalidResponses)
+    const { ctx, adapter } = await harness(invalidResponses.flatMap((response, index) => (
+      (index >= 1 && index <= 19) || index === 22 ? [response, response] : [response]
+    )))
     const probe = registerProbe(ctx)
     const cases = invalidResponses.map((_, index) => `invalid-${String(index)}`)
     const messages: string[] = []
+    const requestCounts = [0]
 
     for (const id of cases) {
       const { session, agent } = await autoSession(ctx, id)
@@ -1166,16 +1379,24 @@ describe('native review request', () => {
       if (!result.isError) throw new Error(`${id} executed`)
       expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
       messages.push(result.error.message)
+      requestCounts.push(adapter.requests.length)
     }
 
     const prefix = 'Auto review of tool "probe" failed; its body was not executed: '
     expect(messages[0]).toBe(`${prefix}auto-review: reviewer ended with error UNKNOWN: provider secret`)
     expect(messages[1]).toBe(`${prefix}auto-review: reviewer output must be one JSON object`)
     expect(messages[12]).toBe(`${prefix}auto-review: reviewer output repeats a JSON member`)
-    expect(messages[19]).toBe(`${prefix}auto-review: reviewer ended with max-tokens`)
+    expect(messages[20]).toBe(`${prefix}auto-review: reviewer ended with max-tokens`)
     for (const message of messages) expect(message.startsWith(prefix)).toBe(true)
     expect(probe.runs()).toBe(0)
-    expect(adapter.requests).toHaveLength(cases.length)
+    let expectedRequests = 0
+    const expectedCounts = [0]
+    for (const [index] of invalidResponses.entries()) {
+      expectedRequests += index === 0 || index === 20 || index === 21 ? 1 : 2
+      expectedCounts.push(expectedRequests)
+    }
+    expect(requestCounts).toEqual(expectedCounts)
+    expect(adapter.requests).toHaveLength(expectedRequests)
   })
   it('reports a non-Error reviewer failure by its string value', async () => {
     const { ctx } = await harness([])
