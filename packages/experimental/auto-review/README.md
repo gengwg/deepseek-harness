@@ -101,7 +101,7 @@ Unloading closes selection and review admission. If the application root remains
 
 #### What the model sees
 
-The reviewer uses the latest `request/header.config` provider and model with the shipped adapter's default reasoning. Its fixed `REVIEW_POLICY` replaces human approval for exactly one action: allow executes immediately with Full access. The user messages contain only the retained facts described above. It returns one strict JSON text object with `risk` and `decision`; deny may include a string `reason`. Reasoning blocks may precede that single text block. Only `low + allow`, `medium + allow/deny`, and `high + deny` are valid.
+The reviewer uses the latest `request/header.config` provider and model with the shipped adapter's default reasoning. Its fixed `REVIEW_POLICY` replaces human approval for exactly one action: allow executes immediately with Full access. The optional `allow` config adds up to 50 deployment-owner grants and 64 KiB of UTF-8 text for medium-risk action classes, each with its exact target, scope, and exclusions; the default empty list leaves the fixed policy unchanged, and grants never authorize high-risk actions. Before review, the integration retains the effective list as an ignorable `plugin:auto-review/grants` record whenever it changes, so the request is reconstructable while that record is retained; format migrations retain plugin records on a best-effort basis, and a later review records the current config again after a loss. The prompt and responses remain unpersisted. The user messages contain only the retained facts described above. It returns one strict JSON text object with `risk` and `decision`; deny may include a string `reason`. Reasoning blocks may precede that single text block. Only `low + allow`, `medium + allow/deny`, and `high + deny` are valid.
 
 #### Token effect
 
@@ -132,7 +132,7 @@ The denial appends an ordinary tool result; it does not rewrite earlier context 
 - Auto requires this layer explicitly enabled. Default Web and Headless, General settings, and new-session defaults do not select it.
 - Mods can submit user-sourced text. The [Claude Code mods bridge](../claude-code-mods/README.md#model-experience) gives both `$.prompt.submit` and `prompt.submit` hook context user authority, including framed submissions without `asUser: true`; text framing does not reduce that authority.
 - Auto provides no file sandbox. The outer `run_code` transport and direct Node effects inside a PTC program do not pass through inner-tool review.
-- Model classification can be wrong. There are no deterministic tool exemptions, persistent grants, configurable policy, or retry layer.
+- Model classification can be wrong. There are no deterministic tool exemptions or retry layer. Configured `allow` entries guide the reviewer rather than bypassing it.
 - In-process Auto children review their own calls. Out-of-process children retain their native permission systems after the parent delegation call is allowed.
 - The reviewer reads the Session action history through the deprecated synchronous `snapshotEvents()` reader under a line-scoped waiver. Prior calls, PTC starts, and the direct parent's initial prompt have no projection or paged reader yet, so the migration stays deferred under the [synchronous-read rules](../../../docs/defensive-patterns/conversation-and-session.md).
 

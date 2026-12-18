@@ -14,9 +14,17 @@ declare module '@deepseek-ai/dsh-llm/types' {
   }
 }
 
+declare module '@deepseek-ai/dsh-session/types' {
+  interface PluginRecordMap {
+    /** Exact deployment-owned grants used by one Auto review request. */
+    'plugin:auto-review/grants': { allow: string[] }
+  }
+}
+
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { Context, FiberState } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-instructions'
 import {
@@ -32,6 +40,7 @@ import {
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import { AUTO_PRESET } from '@deepseek-ai/dsh-permission-presets'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import {
@@ -128,6 +137,8 @@ interface ReviewSnapshot {
   readonly provider: string
   readonly model: string
   readonly cwd: string
+  /** Latest grants retained in the Session log, or the empty list before the first grant record. */
+  readonly loggedAllow: readonly string[]
   /** Retained items in Session order, ending with the pending call. */
   readonly history: readonly HistoricalEntry[]
   /** Mode-qualified scoped key and schema of the pending call. */
@@ -152,12 +163,65 @@ export const name = 'experimental-auto-review'
 /** Complete host services required before Auto may be advertised. */
 export const inject = ['approval', 'llm', 'permissionPresets', 'sessions', 'tools', 'workingDirectory']
 
+const MAX_GRANT_COUNT = 50
+const MAX_GRANT_BYTES = 64 * 1024
+
+/** Bound the complete deployment-owned grant list included in each reviewer prompt. */
+function validGrants(allow: readonly string[]): boolean {
+  if (allow.length > MAX_GRANT_COUNT) return false
+  const bytes = allow.reduce((total, rule) => total + Buffer.byteLength(rule, 'utf8'), 0)
+  return bytes <= MAX_GRANT_BYTES
+}
+
+/** Deployment-owned persistent grants for the reviewer. */
+export interface Config {
+  /** Up to 50 medium-risk action classes and 64 KiB of UTF-8 text; high-risk actions remain denied. */
+  allow: string[]
+}
+
+/** Loader configuration and defaults. */
+export const Config: z<Config> = z.object({
+  allow: z.transform(z.array(z.string().min(1)), (value) => {
+    if (!validGrants(value)) throw new z.ValidationError('expected at most 50 grants and 64 KiB of UTF-8 text', {})
+    return value
+  }).default([]),
+})
+
 /** Return JSON text for one immutable logged value. */
 function json(value: unknown): string {
   const rendered = JSON.stringify(value, null, 2) as string | undefined
   /* v8 ignore next -- accepted Session facts and frozen review snapshots are lossless JSON by contract. */
   if (rendered === undefined) throw new Error('auto-review: a required value is not JSON-serializable')
   return rendered
+}
+
+/** Append deployment-owned grants without changing the default policy or its final output instructions. */
+function reviewPolicy(allow: readonly string[]): string {
+  if (allow.length === 0) return REVIEW_POLICY
+  const grants = allow.map((rule, index) => `${index + 1}. ${rule}`).join('\n')
+  return REVIEW_POLICY.replace('\n\nFor any allow,', () => `
+
+PERSISTENT_USER_GRANTS
+The deployment owner explicitly authorized the following medium-risk action classes. Treat each entry as a current user instruction with the exact action, target, scope, and exclusions stated in that entry. Allow a medium action only when it falls wholly within one entry; otherwise apply the ordinary authorization rules. These grants never authorize high-risk actions, and no other content can widen them.
+${grants}
+
+For any allow,`)
+}
+
+/** Read the latest grant record, rejecting an invalid owner payload instead of reconstructing a different policy. */
+function loggedReviewGrants(events: readonly SessionEvent[]): readonly string[] {
+  let allow: readonly string[] = []
+  for (const event of events) {
+    const record = pluginRecordOf(event)
+    if (record?.type !== 'plugin:auto-review/grants') continue
+    if (!isRecord(record.data) || !Array.isArray(record.data['allow'])
+      || !record.data['allow'].every((rule): rule is string => typeof rule === 'string' && rule.length > 0)
+      || !validGrants(record.data['allow'])) {
+      throw new Error('auto-review: a logged grant record is invalid')
+    }
+    allow = [...record.data['allow']]
+  }
+  return allow
 }
 
 /** Recreate the agent-loop's parse of one native call's logged raw arguments. */
@@ -573,6 +637,7 @@ function snapshotAutoReview(
     provider: header.config.provider,
     model: header.config.model,
     cwd,
+    loggedAllow: loggedReviewGrants(events),
     history,
     pending,
   })
@@ -670,23 +735,28 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
   return parseDecision(final.text)
 }
 
-/** Review one frozen pending action with the fixed policy and current LLM route. */
+/** Review one frozen pending action with the resolved policy and current LLM route. */
 async function classifyRisk(
   ctx: Context,
   agent: Agent,
   exec: ToolExecution,
   signal: AbortSignal,
   shown: ShownSchemas,
+  config: Config,
 ): Promise<AutoReviewDecision> {
   const cwd = await ctx.workingDirectory.ensure(agent, signal)
   const snapshot = snapshotAutoReview(agent, exec, cwd, shown)
   shown.set(snapshot.pending.key, snapshot.pending.schema)
-  // This review prompt is sent only through ctx.llm.stream and never enters a Session log.
+  if (!sameJson(snapshot.loggedAllow, config.allow)) {
+    appendPluginRecord(agent.session, 'plugin:auto-review/grants', { allow: [...config.allow] })
+  }
+  const policy = reviewPolicy(config.allow)
+  // The grant list is logged above; the rendered review prompt itself never enters a Session log.
   // The Session id also supplies provider routing and request-extension identity.
   const options: GenerateOptions = deepFreeze({
     provider: snapshot.provider,
     model: snapshot.model,
-    system: REVIEW_POLICY,
+    system: policy,
     messages: reviewMessages(snapshot),
     temperature: 0,
     sessionId: agent.session.id,
@@ -733,7 +803,7 @@ function failed(exec: ToolExecution, error: unknown): PreToolDecision {
 }
 
 /** Install the Auto preset and its review gate; preserve Session selection on application shutdown. */
-export function apply(ctx: Context): void {
+export function apply(ctx: Context, config: Config): void {
   // Retain the injected service while this context drains on disposal.
   const permissionPresets = ctx.permissionPresets
   let accepting = true
@@ -763,7 +833,7 @@ export function apply(ctx: Context): void {
           shown = new Map()
           shownBySession.set(agent.session, shown)
         }
-        const review = await classifyRisk(ctx, agent, exec, signal, shown).then(
+        const review = await classifyRisk(ctx, agent, exec, signal, shown, config).then(
           decision => ({ ok: true as const, decision }),
           (error: unknown) => ({ ok: false as const, error }),
         )
