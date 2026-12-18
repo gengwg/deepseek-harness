@@ -1084,6 +1084,112 @@ describe('native review request', () => {
     expect(probe.runs()).toBe(0)
   })
 
+  it('retries one malformed reviewer response and accepts a valid retry', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('SENSITIVE_MARKER malformed reviewer output'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'malformed-retry')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('malformed-retry-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests).toHaveLength(2)
+    expect(adapter.requests[0]?.system).toBe(EXPECTED_REVIEW_POLICY)
+    expect(adapter.requests[1]?.system).toContain('previous response')
+    expect(adapter.requests[1]?.messages).toEqual(adapter.requests[0]?.messages)
+    const retryRecords = session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')
+    expect(retryRecords).toHaveLength(1)
+    expect(retryRecords[0]?.data).toEqual({ reason: 'malformed-json' })
+    expect(JSON.stringify(session.snapshotEvents())).not.toContain('SENSITIVE_MARKER')
+  })
+
+  it.each([
+    { name: 'zero blocks', response: [{ type: 'finish', reason: { kind: 'stop' } }] as ReviewScript },
+    { name: 'empty text', response: decisionChunks('') },
+    { name: 'whitespace-only text', response: decisionChunks(' \n\t') },
+  ])('does not retry $name', async ({ response }) => {
+    const { ctx, adapter } = await harness([
+      response,
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'empty-response')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('empty-response-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+    expect(result.error.message).toContain('auto-review: reviewer emitted no content')
+    expect(adapter.requests).toHaveLength(1)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it('does not retry after caller cancellation', async () => {
+    const controller = new AbortController()
+    const malformedThenAbort = async function* (): AsyncIterable<StreamChunk> {
+      yield* decisionChunks('not json')
+      controller.abort()
+    }
+    const { ctx, adapter } = await harness([
+      malformedThenAbort,
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'aborted-retry')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('aborted-retry-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: controller.signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(adapter.requests).toHaveLength(1)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it('fails after one retry when both reviewer responses are malformed', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('not json'),
+      decisionChunks('{"risk":"low","decision":"deny"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'malformed-twice')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('malformed-twice-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+    expect(probe.runs()).toBe(0)
+    expect(adapter.requests).toHaveLength(2)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(1)
+  })
+
   it('includes configured persistent grants in the review policy and Session log', async () => {
     const { ctx, adapter } = await harness([
       decisionChunks('{"risk":"medium","decision":"allow"}'),
@@ -1213,6 +1319,7 @@ describe('native review request', () => {
   it('rejects a high-risk allow response with configured grants', async () => {
     const { ctx } = await harness([
       decisionChunks('{"risk":"high","decision":"allow"}'),
+      decisionChunks('{"risk":"high","decision":"allow"}'),
     ], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['unrelated grant'] })
     const probe = registerProbe(ctx)
     const { session, agent } = await autoSession(ctx, 'configured-high-allow')
@@ -1233,33 +1340,35 @@ describe('native review request', () => {
     const providerFailure = async function* (): AsyncIterable<StreamChunk> {
       throw new Error('provider secret')
     }
-    const invalidResponses: ReviewScript[] = [
-      providerFailure,
-      decisionChunks('null'),
-      decisionChunks('"text"'),
-      decisionChunks('[]'),
-      decisionChunks('{"decision":"allow"}'),
-      decisionChunks('{"risk":"low","decision":"deny"}'),
-      decisionChunks('{"risk":"high","decision":"allow"}'),
-      decisionChunks('{"risk":"medium","decision":"allow","reason":"not allowed"}'),
-      decisionChunks('{"risk":"unknown","decision":"deny"}'),
-      decisionChunks('{"risk":"medium","decision":"deny","reason":1}'),
-      decisionChunks('{"risk":"medium","decision":"deny","extra":true}'),
-      decisionChunks('{"risk":"high","decision":"deny","extra":[{"nested":true}]}'),
-      decisionChunks('{"risk":"medium","risk":"high","decision":"deny"}'),
-      decisionChunks('not json'),
-      [
+    const retryCase = (script: ReviewScript, message: string) => ({ script: [script, script], requests: 2, retryRecords: 1, message })
+    const singleCase = (script: ReviewScript, message: string) => ({ script: [script], requests: 1, retryRecords: 0, message })
+    const cases = [
+      singleCase(providerFailure, 'auto-review: reviewer ended with error UNKNOWN: provider secret'),
+      retryCase(decisionChunks('null'), 'auto-review: reviewer output must be one JSON object'),
+      retryCase(decisionChunks('"text"'), 'auto-review: reviewer output must be one JSON object'),
+      retryCase(decisionChunks('[]'), 'auto-review: reviewer output must be one JSON object'),
+      retryCase(decisionChunks('{"decision":"allow"}'), 'auto-review: reviewer output does not match the risk/decision protocol'),
+      retryCase(decisionChunks('{"risk":"low","decision":"deny"}'), 'auto-review: reviewer output does not match the risk/decision protocol'),
+      retryCase(decisionChunks('{"risk":"high","decision":"allow"}'), 'auto-review: reviewer output does not match the risk/decision protocol'),
+      retryCase(decisionChunks('{"risk":"medium","decision":"allow","reason":"not allowed"}'), 'auto-review: reviewer output does not match the risk/decision protocol'),
+      retryCase(decisionChunks('{"risk":"unknown","decision":"deny"}'), 'auto-review: reviewer output does not match the risk/decision protocol'),
+      retryCase(decisionChunks('{"risk":"medium","decision":"deny","reason":1}'), 'auto-review: reviewer output does not match the risk/decision protocol'),
+      retryCase(decisionChunks('{"risk":"medium","decision":"deny","extra":true}'), 'auto-review: reviewer output does not match the risk/decision protocol'),
+      retryCase(decisionChunks('{"risk":"high","decision":"deny","extra":[{"nested":true}]}'), 'auto-review: reviewer output does not match the risk/decision protocol'),
+      retryCase(decisionChunks('{"risk":"medium","risk":"high","decision":"deny"}'), 'auto-review: reviewer output repeats a JSON member'),
+      retryCase(decisionChunks('not json'), 'auto-review: reviewer output is not valid JSON'),
+      retryCase([
         { type: 'block-start', index: 0, blockType: 'reasoning' },
         { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'hidden' } },
         { type: 'finish', reason: { kind: 'stop' } },
-      ],
-      [
+      ], 'auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block'),
+      retryCase([
         ...decisionChunks('{"risk":"low","decision":"allow"}').slice(0, -1),
         { type: 'block-start', index: 1, blockType: 'text' },
         { type: 'block-end', index: 1, block: { type: 'text', text: 'second' } },
         { type: 'finish', reason: { kind: 'stop' } },
-      ],
-      [
+      ], 'auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block'),
+      retryCase([
         { type: 'block-start', index: 0, blockType: 'tool-call' },
         {
           type: 'tool-call-delta', index: 0, id: brandString<ToolCallId>('review-tool'),
@@ -1270,8 +1379,8 @@ describe('native review request', () => {
           block: { type: 'tool-call', id: brandString<ToolCallId>('review-tool'), name: 'unexpected', arguments: '{}' },
         },
         { type: 'finish', reason: { kind: 'stop' } },
-      ],
-      [
+      ], 'auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block'),
+      retryCase([
         { type: 'block-start', index: 0, blockType: 'image' },
         {
           type: 'block-end', index: 0,
@@ -1283,59 +1392,45 @@ describe('native review request', () => {
           },
         },
         { type: 'finish', reason: { kind: 'stop' } },
-      ],
-      [
+      ], 'auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block'),
+      retryCase([
         ...decisionChunks('{"risk":"low","decision":"allow"}').slice(0, -1),
         { type: 'block-start', index: 1, blockType: 'reasoning' },
         { type: 'reasoning-delta', index: 1, text: 'late reasoning' },
         { type: 'block-end', index: 1, block: { type: 'reasoning', text: 'late reasoning' } },
         { type: 'finish', reason: { kind: 'stop' } },
-      ],
-      [
+      ], 'auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block'),
+      singleCase([
         { type: 'block-start', index: 0, blockType: 'text' },
         { type: 'block-end', index: 0, block: { type: 'text', text: '{"risk":"low","decision":"allow"}' } },
         { type: 'finish', reason: { kind: 'max-tokens' } },
-      ],
-      decisionChunks('{"risk":"low","decision":"allow"}').slice(0, -1),
-      [
+      ], 'auto-review: reviewer ended with max-tokens'),
+      singleCase(decisionChunks('{"risk":"low","decision":"allow"}').slice(0, -1), 'auto-review: reviewer emitted no terminal finish'),
+      retryCase([
         ...decisionChunks('{"risk":"low","decision":"allow"}'),
         { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } },
-      ],
+      ], 'auto-review: reviewer emitted data after its terminal finish'),
     ]
-    const { ctx, adapter } = await harness(invalidResponses)
-    const probe = registerProbe(ctx)
-    const cases = invalidResponses.map((_, index) => `invalid-${String(index)}`)
-    const messages: string[] = []
-
-    for (const id of cases) {
-      const { session, agent } = await autoSession(ctx, id)
-      const schema: ToolSchema = {
-        name: 'probe', description: 'probe', parameters: { type: 'object' },
-      }
-      appendHeader(session, [schema])
-      const callId = brandString<ToolCallId>(`${id}-call`)
+    for (const [index, testCase] of cases.entries()) {
+      const { ctx, adapter } = await harness(testCase.script)
+      const probe = registerProbe(ctx)
+      const { session, agent } = await autoSession(ctx, `invalid-${index}`)
+      appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+      const callId = brandString<ToolCallId>(`invalid-${index}-call`)
       appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
       appendNativeCall(session, callId, 'probe', '{}')
-      const result = await executeToolFixture(ctx, {
-        signal: new AbortController().signal,
-        callId,
-        name: 'probe',
-        arguments: {},
-        agent,
-      })
-      if (!result.isError) throw new Error(`${id} executed`)
-      expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
-      messages.push(result.error.message)
-    }
 
-    const prefix = 'Auto review of tool "probe" failed; its body was not executed: '
-    expect(messages[0]).toBe(`${prefix}auto-review: reviewer ended with error UNKNOWN: provider secret`)
-    expect(messages[1]).toBe(`${prefix}auto-review: reviewer output must be one JSON object`)
-    expect(messages[12]).toBe(`${prefix}auto-review: reviewer output repeats a JSON member`)
-    expect(messages[19]).toBe(`${prefix}auto-review: reviewer ended with max-tokens`)
-    for (const message of messages) expect(message.startsWith(prefix)).toBe(true)
-    expect(probe.runs()).toBe(0)
-    expect(adapter.requests).toHaveLength(cases.length)
+      const result = await executeToolFixture(ctx, {
+        signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+      })
+
+      if (!result.isError) throw new Error(`invalid-${index} executed`)
+      expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+      expect(result.error.message).toBe(`Auto review of tool "probe" failed; its body was not executed: ${testCase.message}`)
+      expect(adapter.requests).toHaveLength(testCase.requests)
+      expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(testCase.retryRecords)
+      expect(probe.runs()).toBe(0)
+    }
   })
   it('reports a non-Error reviewer failure by its string value', async () => {
     const { ctx } = await harness([])

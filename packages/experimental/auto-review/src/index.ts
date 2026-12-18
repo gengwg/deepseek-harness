@@ -1,7 +1,8 @@
 /**
  * LLM-backed authorization gate for the current-session-only Auto permission
- * preset. Every native call and every started PTC inner call is reviewed once
- * before its body; the outer `run_code` transport is deliberately excluded.
+ * preset. Every native call and every started PTC inner call is reviewed before
+ * its body, with one retry for malformed reviewer output; the outer `run_code`
+ * transport is deliberately excluded.
  * Under the `ask` approval policy a reviewer denial asks the user; under
  * `never` it is final.
  *
@@ -18,6 +19,8 @@ declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     /** Exact deployment-owned grants used by one Auto review request. */
     'plugin:auto-review/grants': { allow: string[] }
+    /** Stable reason code for the single formatting retry. */
+    'plugin:auto-review/retry': { reason: 'malformed-json' }
   }
 }
 
@@ -29,6 +32,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-instructions'
 import {
   BlockAssembler,
+  HarnessError,
   type ContentBlock,
   type GenerateOptions,
   type MessageSource,
@@ -217,7 +221,7 @@ function loggedReviewGrants(events: readonly SessionEvent[]): readonly string[] 
     if (!isRecord(record.data) || !Array.isArray(record.data['allow'])
       || !record.data['allow'].every((rule): rule is string => typeof rule === 'string' && rule.length > 0)
       || !validGrants(record.data['allow'])) {
-      throw new Error('auto-review: a logged grant record is invalid')
+      throw new HarnessError('auto-review: a logged grant record is invalid', 'AUTO_REVIEW_INVALID_GRANT_RECORD')
     }
     allow = [...record.data['allow']]
   }
@@ -679,16 +683,33 @@ function topLevelMemberCount(text: string): number {
   return count
 }
 
+/** A malformed reviewer response that may succeed after one formatting retry. */
+class ReviewProtocolError extends HarnessError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, 'AUTO_REVIEW_PROTOCOL', options)
+  }
+}
+
+/** Mark assembler or parser failures as retryable without retaining response excerpts. */
+function asReviewProtocolError(error: unknown): ReviewProtocolError {
+  return new ReviewProtocolError('auto-review: reviewer output is not valid JSON', { cause: error })
+}
+
 /** Parse the closed risk/decision protocol and its fixed safety combinations. */
 function parseDecision(text: string): AutoReviewDecision {
-  const value: unknown = JSON.parse(text)
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch (error) {
+    throw asReviewProtocolError(error)
+  }
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('auto-review: reviewer output must be one JSON object')
+    throw new ReviewProtocolError('auto-review: reviewer output must be one JSON object')
   }
   const record = value as Record<string, unknown>
   const keys = Object.keys(record)
   if (topLevelMemberCount(text) !== keys.length) {
-    throw new Error('auto-review: reviewer output repeats a JSON member')
+    throw new ReviewProtocolError('auto-review: reviewer output repeats a JSON member')
   }
   const risk = record['risk']
   const decision = record['decision']
@@ -705,7 +726,7 @@ function parseDecision(text: string): AutoReviewDecision {
     && typeof record['reason'] === 'string') {
     return { risk, decision, reason: record['reason'] }
   }
-  throw new Error('auto-review: reviewer output does not match the risk/decision protocol')
+  throw new ReviewProtocolError('auto-review: reviewer output does not match the risk/decision protocol')
 }
 
 /** Consume zero or more reasoning blocks, one JSON text block, and one terminal stop. */
@@ -713,8 +734,12 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
   const assembler = new BlockAssembler()
   let finished = false
   for await (const chunk of stream) {
-    if (finished) throw new Error('auto-review: reviewer emitted data after its terminal finish')
-    assembler.push(chunk)
+    if (finished) throw new ReviewProtocolError('auto-review: reviewer emitted data after its terminal finish')
+    try {
+      assembler.push(chunk)
+    } catch (error) {
+      throw asReviewProtocolError(error)
+    }
     if (chunk.type === 'finish') {
       finished = true
       if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
@@ -727,10 +752,19 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
     }
   }
   if (!finished) throw new Error('auto-review: reviewer emitted no terminal finish')
-  const blocks = assembler.blocks()
+  const blocks = (() => {
+    try {
+      return assembler.blocks()
+    } catch (error) {
+      throw asReviewProtocolError(error)
+    }
+  })()
   const final = blocks.at(-1)
+  if (blocks.length === 0 || final?.type === 'text' && final.text.trim() === '') {
+    throw new HarnessError('auto-review: reviewer emitted no content', 'AUTO_REVIEW_EMPTY_RESPONSE')
+  }
   if (final?.type !== 'text' || blocks.slice(0, -1).some(block => block.type !== 'reasoning')) {
-    throw new Error('auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block')
+    throw new ReviewProtocolError('auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block')
   }
   return parseDecision(final.text)
 }
@@ -751,7 +785,7 @@ async function classifyRisk(
     appendPluginRecord(agent.session, 'plugin:auto-review/grants', { allow: [...config.allow] })
   }
   const policy = reviewPolicy(config.allow)
-  // The grant list is logged above; the rendered review prompt itself never enters a Session log.
+  // The grant list and any retry diagnostic are logged; the rendered prompt and responses are not.
   // The Session id also supplies provider routing and request-extension identity.
   const options: GenerateOptions = deepFreeze({
     provider: snapshot.provider,
@@ -763,7 +797,16 @@ async function classifyRisk(
     purpose: 'auto-review',
     signal,
   })
-  return readDecision(ctx.llm.stream(options))
+  try {
+    return await readDecision(ctx.llm.stream(options))
+  } catch (error) {
+    if (!(error instanceof ReviewProtocolError) || isAborted(signal)) throw error
+    appendPluginRecord(agent.session, 'plugin:auto-review/retry', { reason: 'malformed-json' })
+    return readDecision(ctx.llm.stream(deepFreeze({
+      ...options,
+      system: `${policy}\n\nYour previous response was not a valid risk/decision JSON object. Return exactly one valid JSON object and no other text.`,
+    })))
+  }
 }
 
 /** Materialize the fixed model-facing final Auto denial plus optional UI detail. */
