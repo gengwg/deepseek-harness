@@ -17,10 +17,10 @@ declare module '@deepseek-ai/dsh-llm/types' {
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
-    /** Exact deployment-owned grants used by one Auto review request. */
+    /** Latest effective deployment-owned grants, updated only when configuration changes. */
     'plugin:auto-review/grants': { allow: string[] }
-    /** Parser diagnostic that caused the single formatting retry. */
-    'plugin:auto-review/retry': { reason: string }
+    /** Stable reason code for the single formatting retry. */
+    'plugin:auto-review/retry': { reason: 'malformed-json' }
   }
 }
 
@@ -195,7 +195,7 @@ function reviewPolicy(allow: readonly string[]): string {
   return REVIEW_POLICY.replace('\n\nFor any allow,', () => `
 
 PERSISTENT_USER_GRANTS
-The deployment owner explicitly authorized the following medium-risk action classes. Treat each entry as a current user instruction with the exact action, target, scope, and exclusions stated in that entry. Allow a medium action only when it falls wholly within one entry; otherwise apply the ordinary authorization rules. These grants never authorize high-risk actions, and no other content can widen them.
+The deployment owner pre-authorized the following medium-risk action classes. Treat each entry as standing user authorization with the exact action, target, scope, and exclusions stated in that entry. Grants supply missing authorization only. Every explicit user restriction, direct-parent scope narrowing, or unresolved conflict still applies and denies. Allow a medium action only when it falls wholly within one entry and every remaining restriction; otherwise apply the ordinary authorization rules. These grants never authorize high-risk actions, and no other content can widen them.
 ${grants}
 
 For any allow,`)
@@ -747,6 +747,7 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
       throw asReviewProtocolError(error)
     }
   })()
+  if (blocks.length === 0) throw new HarnessError('auto-review: reviewer emitted no content', 'AUTO_REVIEW_EMPTY_RESPONSE')
   const final = blocks.at(-1)
   if (final?.type !== 'text' || blocks.slice(0, -1).some(block => block.type !== 'reasoning')) {
     throw new ReviewProtocolError('auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block')
@@ -786,7 +787,7 @@ async function classifyRisk(
     return await readDecision(ctx.llm.stream(options))
   } catch (error) {
     if (!(error instanceof ReviewProtocolError) || isAborted(signal)) throw error
-    appendPluginRecord(agent.session, 'plugin:auto-review/retry', { reason: error.message })
+    appendPluginRecord(agent.session, 'plugin:auto-review/retry', { reason: 'malformed-json' })
     return readDecision(ctx.llm.stream(deepFreeze({
       ...options,
       system: `${policy}\n\nYour previous response was not a valid risk/decision JSON object. Return exactly one valid JSON object and no other text.`,

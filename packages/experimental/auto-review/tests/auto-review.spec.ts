@@ -1099,8 +1099,59 @@ describe('native review request', () => {
     expect(adapter.requests[1]?.messages).toEqual(adapter.requests[0]?.messages)
     const retryRecords = session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')
     expect(retryRecords).toHaveLength(1)
-    expect(retryRecords[0]?.data).toEqual({ reason: 'auto-review: reviewer output is not valid JSON' })
+    expect(retryRecords[0]?.data).toEqual({ reason: 'malformed-json' })
     expect(JSON.stringify(session.snapshotEvents())).not.toContain('SENSITIVE_MARKER')
+  })
+
+  it('does not retry an empty reviewer response', async () => {
+    const { ctx, adapter } = await harness([
+      [{ type: 'finish', reason: { kind: 'stop' } }],
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'empty-response')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('empty-response-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+    expect(result.error.message).toContain('auto-review: reviewer emitted no content')
+    expect(adapter.requests).toHaveLength(1)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it('does not retry after caller cancellation', async () => {
+    const controller = new AbortController()
+    const malformedThenAbort = async function* (): AsyncIterable<StreamChunk> {
+      yield* decisionChunks('not json')
+      controller.abort()
+    }
+    const { ctx, adapter } = await harness([
+      malformedThenAbort,
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'aborted-retry')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('aborted-retry-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: controller.signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(adapter.requests).toHaveLength(1)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
   })
 
   it('includes configured persistent grants in initial and retry review policies', async () => {
@@ -1110,7 +1161,7 @@ describe('native review request', () => {
     ], { presets: PRESETS, defaultPreset: 'workspace-write' }, {
       allow: [
         'Merge a reviewed pull request in the user\'s own repository.',
-        'Run read-only diagnostics on host example.internal; any state change stays blocked.',
+        'Run read-only diagnostics on host example.com; any state change stays blocked.',
         "Preserve $&, $', and $` literally.",
       ],
     })
@@ -1131,9 +1182,10 @@ describe('native review request', () => {
     for (const request of adapter.requests) {
       expect(request.system).toContain('PERSISTENT_USER_GRANTS')
       expect(request.system).toContain('1. Merge a reviewed pull request in the user\'s own repository.')
-      expect(request.system).toContain('2. Run read-only diagnostics on host example.internal; any state change stays blocked.')
+      expect(request.system).toContain('2. Run read-only diagnostics on host example.com; any state change stays blocked.')
       expect(request.system).toContain("3. Preserve $&, $', and $` literally.")
       expect(request.system).toContain('These grants never authorize high-risk actions')
+      expect(request.system).toContain('Grants supply missing authorization only. Every explicit user restriction, direct-parent scope narrowing, or unresolved conflict still applies and denies.')
       expect(request.system?.indexOf('PERSISTENT_USER_GRANTS') ?? -1).toBeLessThan(request.system?.indexOf('For any allow') ?? -1)
     }
     expect(adapter.requests[1]?.system).toContain('previous response')
@@ -1143,7 +1195,7 @@ describe('native review request', () => {
       data: {
         allow: [
           'Merge a reviewed pull request in the user\'s own repository.',
-          'Run read-only diagnostics on host example.internal; any state change stays blocked.',
+          'Run read-only diagnostics on host example.com; any state change stays blocked.',
           "Preserve $&, $', and $` literally.",
         ],
       },
