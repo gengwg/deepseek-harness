@@ -1113,7 +1113,7 @@ describe('native review request', () => {
   })
 
   it.each([
-    { name: 'zero blocks', response: [{ type: 'finish', reason: { kind: 'stop' } }] },
+    { name: 'zero blocks', response: [{ type: 'finish', reason: { kind: 'stop' } }] as ReviewScript },
     { name: 'empty text', response: decisionChunks('') },
     { name: 'whitespace-only text', response: decisionChunks(' \n\t') },
   ])('does not retry $name', async ({ response }) => {
