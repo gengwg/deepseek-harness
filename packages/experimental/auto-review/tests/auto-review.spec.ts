@@ -1285,6 +1285,57 @@ describe('native review request', () => {
     await reinstalled.dispose()
   })
 
+  it('does not retry a low-risk denial with a reason', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('{"risk":"low","decision":"deny","reason":"no"}'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'low-deny-reason')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('low-deny-reason-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+    expect(adapter.requests).toHaveLength(1)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it('records malformed stream structure separately from malformed JSON', async () => {
+    const { ctx, adapter } = await harness([
+      [
+        { type: 'block-start', index: 0, blockType: 'reasoning' },
+        { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'no decision' } },
+        { type: 'finish', reason: { kind: 'stop' } },
+      ],
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'malformed-stream')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('malformed-stream-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(adapter.requests).toHaveLength(2)
+    const retryRecords = session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')
+    expect(retryRecords).toHaveLength(1)
+    expect(retryRecords[0]?.data).toEqual({ reason: 'malformed-stream' })
+    expect(probe.runs()).toBe(1)
+  })
+
   it('fails closed for a malformed stored grant record', async () => {
     const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['valid grant'] })
     const probe = registerProbe(ctx)
@@ -1453,7 +1504,7 @@ describe('native review request', () => {
       ],
     ]
     const { ctx, adapter } = await harness(invalidResponses.flatMap((response, index) => (
-      (index >= 1 && index <= 19 && index !== 5 && index !== 6 && index !== 7) || index === 22 ? [response, response] : [response]
+      (index >= 1 && index <= 19 && (index < 5 || index > 11)) || index === 22 ? [response, response] : [response]
     )))
     const probe = registerProbe(ctx)
     const cases = invalidResponses.map((_, index) => `invalid-${String(index)}`)
@@ -1499,7 +1550,7 @@ describe('native review request', () => {
     let expectedRequests = 0
     const expectedCounts = [0]
     for (const [index] of invalidResponses.entries()) {
-      expectedRequests += index === 0 || index === 5 || index === 6 || index === 7 || index === 20 || index === 21 ? 1 : 2
+      expectedRequests += index === 0 || (index >= 5 && index <= 11) || index === 20 || index === 21 ? 1 : 2
       expectedCounts.push(expectedRequests)
     }
     expect(requestCounts).toEqual(expectedCounts)

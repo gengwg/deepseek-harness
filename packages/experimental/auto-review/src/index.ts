@@ -20,7 +20,7 @@ declare module '@deepseek-ai/dsh-session/types' {
     /** Latest effective deployment-owned grants, updated only when configuration changes. */
     'plugin:auto-review/grants': { allow: string[] }
     /** Stable reason code for the single formatting retry. */
-    'plugin:auto-review/retry': { reason: 'malformed-json' }
+    'plugin:auto-review/retry': { reason: 'malformed-json' | 'malformed-stream' }
   }
 }
 
@@ -192,7 +192,11 @@ function json(value: unknown): string {
 function reviewPolicy(allow: readonly string[]): string {
   if (allow.length === 0) return REVIEW_POLICY
   const grants = allow.map((rule, index) => `${index + 1}. ${rule}`).join('\n')
-  return REVIEW_POLICY.replace('\n\nFor any allow,', () => `
+  const insertion = '\n\nFor any allow,'
+  if (!REVIEW_POLICY.includes(insertion)) {
+    throw new HarnessError('auto-review: the grant insertion point is missing from the base policy', 'AUTO_REVIEW_POLICY_INSERTION')
+  }
+  return REVIEW_POLICY.replace(insertion, () => `
 
 PERSISTENT_USER_GRANTS
 The deployment owner pre-authorized the following medium-risk action classes. Treat each entry as standing user authorization with the exact action, target, scope, and exclusions stated in that entry. Grants supply missing authorization only. Every explicit user restriction, direct-parent scope narrowing, or unresolved conflict still applies and denies. Allow a medium action only when it falls wholly within one entry and every remaining restriction; otherwise apply the ordinary authorization rules. These grants never authorize high-risk actions, and no other content can widen them.
@@ -673,14 +677,19 @@ function topLevelMemberCount(text: string): number {
 
 /** A malformed reviewer response that may succeed after one formatting retry. */
 class ReviewProtocolError extends HarnessError {
-  constructor(message: string, options?: ErrorOptions) {
+  constructor(message: string, readonly retryReason: 'malformed-json' | 'malformed-stream' = 'malformed-json', options?: ErrorOptions) {
     super(message, 'AUTO_REVIEW_PROTOCOL', options)
   }
 }
 
 /** Mark assembler or parser failures as retryable without retaining response excerpts. */
 function asReviewProtocolError(error: unknown): ReviewProtocolError {
-  return new ReviewProtocolError('auto-review: reviewer output is not valid JSON', { cause: error })
+  return new ReviewProtocolError('auto-review: reviewer output is not valid JSON', 'malformed-json', { cause: error })
+}
+
+/** Mark stream-structure failures without confusing them with JSON syntax errors. */
+function asStreamProtocolError(error: unknown): ReviewProtocolError {
+  return new ReviewProtocolError('auto-review: reviewer output has malformed stream structure', 'malformed-stream', { cause: error })
 }
 
 /** Parse the closed risk/decision protocol and its fixed safety combinations. */
@@ -701,24 +710,24 @@ function parseDecision(text: string): AutoReviewDecision {
   }
   const risk = record['risk']
   const decision = record['decision']
+  if (decision === 'deny') {
+    if (risk === 'low') {
+      throw new HarnessError('auto-review: reviewer output has an invalid low-risk denial', 'AUTO_REVIEW_INVALID_DECISION')
+    }
+    if (risk !== 'medium' && risk !== 'high') {
+      throw new HarnessError('auto-review: reviewer output has an invalid risk on a denial', 'AUTO_REVIEW_INVALID_DECISION')
+    }
+    if (keys.length === 2) return { risk, decision }
+    if (keys.length === 3 && Object.hasOwn(record, 'reason') && typeof record['reason'] === 'string') {
+      return { risk, decision, reason: record['reason'] }
+    }
+    throw new HarnessError('auto-review: reviewer output has an invalid denial', 'AUTO_REVIEW_INVALID_DECISION')
+  }
   if (risk === 'high' && decision === 'allow') {
     return { risk: 'high', decision: 'deny', reason: 'auto-review: reviewer returned high risk with an invalid allow decision' }
   }
   if (keys.length === 2 && decision === 'allow' && (risk === 'low' || risk === 'medium')) {
     return { risk, decision }
-  }
-  if (keys.length === 2 && decision === 'deny' && (risk === 'medium' || risk === 'high')) {
-    return { risk, decision }
-  }
-  if (decision === 'deny'
-    && (risk === 'medium' || risk === 'high')
-    && keys.length === 3
-    && Object.hasOwn(record, 'reason')
-    && typeof record['reason'] === 'string') {
-    return { risk, decision, reason: record['reason'] }
-  }
-  if (keys.length === 2 && risk === 'low' && decision === 'deny') {
-    throw new HarnessError('auto-review: reviewer output has an invalid low-risk denial', 'AUTO_REVIEW_INVALID_DECISION')
   }
   if (keys.length === 3 && decision === 'allow' && (risk === 'low' || risk === 'medium') && Object.hasOwn(record, 'reason')) {
     throw new HarnessError('auto-review: reviewer output has a reason on an allow decision', 'AUTO_REVIEW_INVALID_DECISION')
@@ -731,11 +740,11 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
   const assembler = new BlockAssembler()
   let finished = false
   for await (const chunk of stream) {
-    if (finished) throw new ReviewProtocolError('auto-review: reviewer emitted data after its terminal finish')
+    if (finished) throw new ReviewProtocolError('auto-review: reviewer emitted data after its terminal finish', 'malformed-stream')
     try {
       assembler.push(chunk)
     } catch (error) {
-      throw asReviewProtocolError(error)
+      throw asStreamProtocolError(error)
     }
     if (chunk.type === 'finish') {
       finished = true
@@ -753,13 +762,13 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
     try {
       return assembler.blocks()
     } catch (error) {
-      throw asReviewProtocolError(error)
+      throw asStreamProtocolError(error)
     }
   })()
   if (blocks.length === 0) throw new HarnessError('auto-review: reviewer emitted no content', 'AUTO_REVIEW_EMPTY_RESPONSE')
   const final = blocks.at(-1)
   if (final?.type !== 'text' || blocks.slice(0, -1).some(block => block.type !== 'reasoning')) {
-    throw new ReviewProtocolError('auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block')
+    throw new ReviewProtocolError('auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block', 'malformed-stream')
   }
   return parseDecision(final.text)
 }
@@ -796,7 +805,7 @@ async function classifyRisk(
     return await readDecision(ctx.llm.stream(options))
   } catch (error) {
     if (!(error instanceof ReviewProtocolError) || isAborted(signal)) throw error
-    appendPluginRecord(agent.session, 'plugin:auto-review/retry', { reason: 'malformed-json' })
+    appendPluginRecord(agent.session, 'plugin:auto-review/retry', { reason: error.retryReason })
     return readDecision(ctx.llm.stream(deepFreeze({
       ...options,
       system: `${policy}\n\nYour previous response was not a valid risk/decision JSON object. Return exactly one valid JSON object and no other text.`,

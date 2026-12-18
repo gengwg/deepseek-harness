@@ -16,6 +16,7 @@ export const inject = ['llm']
  * @param config - optional fixed response for the CLI smoke.
  */
 export function apply(ctx: Context, config: Config): void {
+  const malformedAttempts = new Map<string, number>()
   ctx.on('llm/stream', async function* (options, next): AsyncIterable<StreamChunk> {
     if (!options.system?.startsWith('REVIEW_POLICY\n')) {
       yield* next()
@@ -33,7 +34,9 @@ export function apply(ctx: Context, config: Config): void {
       yield { type: 'finish', reason: { kind: 'error', failure: { code: 'SERVER', message: 'review provider unavailable' } } }
       return
     }
-    const response = mode === 'malformed' ? '{"risk":"low","decision":"deny"}'
+    const malformedAttempt = malformedAttempts.get(mode) ?? 0
+    malformedAttempts.set(mode, malformedAttempt + 1)
+    const response = mode === 'malformed' && malformedAttempt === 0 ? 'not json'
       : mode === 'deny' ? '{"risk":"medium","decision":"deny","reason":"The caller did not authorize this target."}'
         : '{"risk":"medium","decision":"allow"}'
     yield { type: 'block-start', index: 0, blockType: 'text' }
