@@ -759,8 +759,10 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
       throw asReviewProtocolError(error)
     }
   })()
-  if (blocks.length === 0) throw new HarnessError('auto-review: reviewer emitted no content', 'AUTO_REVIEW_EMPTY_RESPONSE')
   const final = blocks.at(-1)
+  if (blocks.length === 0 || final?.type === 'text' && final.text.trim() === '') {
+    throw new HarnessError('auto-review: reviewer emitted no content', 'AUTO_REVIEW_EMPTY_RESPONSE')
+  }
   if (final?.type !== 'text' || blocks.slice(0, -1).some(block => block.type !== 'reasoning')) {
     throw new ReviewProtocolError('auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block')
   }
