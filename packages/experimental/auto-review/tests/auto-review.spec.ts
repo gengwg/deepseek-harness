@@ -32,7 +32,7 @@ import {
   type Session,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session'
-import SessionStore from '@deepseek-ai/dsh-session-store'
+import SessionStore, { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SubagentRuntime, {
@@ -136,6 +136,7 @@ function reasoningDecisionChunks(text: string): StreamChunk[] {
 async function harness(
   script: ReviewScript[],
   permissionConfig: NonNullable<Parameters<typeof PermissionPresetService.Config>[0]> = { presets: PRESETS, defaultPreset: 'workspace-write' },
+  autoConfig: AutoReview.Config = { allow: [] },
 ): Promise<{ ctx: Context; adapter: RecordingAdapter; auto: PluginFiber }> {
   const ctx = new Context()
   provideWorkingDirectoryFixture(ctx)
@@ -161,7 +162,7 @@ async function harness(
     yield (await ctx.plugin(ApprovalService, { policy: 'ask' })).dispose
     yield (await ctx.plugin(PermissionPresetService, permissionConfig)).dispose
     yield ctx.llm.registerAdapter(['review'], adapter)
-    auto = await ctx.plugin(AutoReview)
+    auto = await ctx.plugin(AutoReview, autoConfig)
     yield auto.dispose
   })
   if (auto === undefined) throw new Error('Auto fixture did not activate')
@@ -291,6 +292,20 @@ async function until(predicate: () => boolean): Promise<void> {
   }
   if (!predicate()) throw new Error('condition did not become true')
 }
+
+describe('persistent grant config', () => {
+  it.each([
+    { name: 'exact entry cap', allow: Array.from({ length: 50 }, (_, index) => `rule ${index}`), valid: true },
+    { name: 'entry cap plus one', allow: Array.from({ length: 51 }, (_, index) => `rule ${index}`), valid: false },
+    { name: 'exact byte cap', allow: ['x'.repeat(65_536)], valid: true },
+    { name: 'byte cap plus one', allow: ['x'.repeat(65_537)], valid: false },
+    { name: 'multibyte exact byte cap', allow: ['😀'.repeat(16_384)], valid: true },
+    { name: 'multibyte byte cap plus one', allow: [`${'😀'.repeat(16_384)}x`], valid: false },
+  ])('validates $name', async ({ allow, valid }) => {
+    const result = await AutoReview.Config['~standard'].validate({ allow })
+    expect(result.issues === undefined).toBe(valid)
+  })
+})
 
 describe('native review request', () => {
   it('uses the latest route and exactly the filtered logged input', async () => {
@@ -1066,6 +1081,151 @@ describe('native review request', () => {
 
     expect(result).toMatchObject({ isError: true, error: { message: 'downstream guard' } })
     expect(asked).toBe(false)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it('includes configured persistent grants in the review policy and Session log', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('{"risk":"medium","decision":"allow"}'),
+    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, {
+      allow: [
+        'Merge a reviewed pull request in the user\'s own repository.',
+        'Run read-only diagnostics on host host.example.test; any state change stays blocked.',
+        "Preserve $&, $', and $` literally.",
+      ],
+    })
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'persistent-grants')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('persistent-grants-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests).toHaveLength(1)
+    const request = adapter.requests[0]
+    expect(request?.system).toContain('PERSISTENT_USER_GRANTS')
+    expect(request?.system).toContain('1. Merge a reviewed pull request in the user\'s own repository.')
+    expect(request?.system).toContain('2. Run read-only diagnostics on host host.example.test; any state change stays blocked.')
+    expect(request?.system).toContain("3. Preserve $&, $', and $` literally.")
+    expect(request?.system).toContain('These grants never authorize high-risk actions')
+    expect(request?.system?.indexOf('PERSISTENT_USER_GRANTS') ?? -1).toBeLessThan(request?.system?.indexOf('For any allow') ?? -1)
+    const grantRecords = session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')
+    expect(grantRecords).toHaveLength(1)
+    expect(grantRecords[0]?.data).toEqual({
+      allow: [
+        'Merge a reviewed pull request in the user\'s own repository.',
+        'Run read-only diagnostics on host host.example.test; any state change stays blocked.',
+        "Preserve $&, $', and $` literally.",
+      ],
+    })
+  })
+
+  it('reuses logged grants and records only a changed configuration', async () => {
+    const { ctx, adapter, auto } = await harness([
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['first grant'] })
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'persistent-grants-restart')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const execute = async (step: number): Promise<void> => {
+      const callId = brandString<ToolCallId>(`persistent-grants-restart-${step}`)
+      appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }], 1, step)
+      appendNativeCall(session, callId, 'probe', '{}', 1, step)
+      const result = await executeToolFixture(ctx, {
+        signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+      })
+      expect(result.isError).toBe(false)
+    }
+
+    await execute(1)
+    await execute(2)
+    expect(adapter.requests).toHaveLength(2)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')).toHaveLength(1)
+
+    await auto.dispose()
+    const reinstalledSame = await ctx.plugin(AutoReview, { allow: ['first grant'] })
+    ctx.permissionPresets.set(session, AUTO_PRESET)
+    await execute(3)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')).toHaveLength(1)
+
+    await reinstalledSame.dispose()
+    const reinstalled = await ctx.plugin(AutoReview, { allow: ['replacement grant'] })
+    ctx.permissionPresets.set(session, AUTO_PRESET)
+    await execute(4)
+
+    const records = session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')
+    expect(records).toHaveLength(2)
+    expect(records[1]?.data).toEqual({ allow: ['replacement grant'] })
+    expect(probe.runs()).toBe(4)
+    await reinstalled.dispose()
+  })
+
+  it('fails closed for a malformed stored grant record', async () => {
+    const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['valid grant'] })
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'malformed-grant-record')
+    appendPluginRecord(session, 'plugin:auto-review/grants', { allow: [42] } as never)
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('malformed-grant-record-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    expectReviewFailure(result, 'auto-review: a logged grant record is invalid')
+    expect(adapter.requests).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it.each([
+    ['too many entries', Array.from({ length: 51 }, (_, index) => `rule ${index}`)],
+    ['too many UTF-8 bytes', [`${'😀'.repeat(16_384)}x`]],
+  ])('fails closed for a stored grant record with %s', async (_name, allow) => {
+    const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['valid grant'] })
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, `oversized-grant-record-${_name}`)
+    appendPluginRecord(session, 'plugin:auto-review/grants', { allow })
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>(`oversized-grant-record-call-${_name}`)
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    expectReviewFailure(result, 'auto-review: a logged grant record is invalid')
+    expect(adapter.requests).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it('rejects a high-risk allow response with configured grants', async () => {
+    const { ctx } = await harness([
+      decisionChunks('{"risk":"high","decision":"allow"}'),
+    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['unrelated grant'] })
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'configured-high-allow')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('configured-high-allow-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    expectReviewFailure(result, 'auto-review: reviewer output does not match the risk/decision protocol')
     expect(probe.runs()).toBe(0)
   })
 
