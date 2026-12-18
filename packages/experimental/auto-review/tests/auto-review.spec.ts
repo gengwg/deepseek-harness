@@ -1202,6 +1202,53 @@ describe('native review request', () => {
     })
   })
 
+  it('denies a high-risk allow without retrying', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('{"risk":"high","decision":"allow"}'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'high-allow')
+    setApprovalPolicy(session, 'never')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('high-allow-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('high-risk call executed')
+    expect(result.error.info).toMatchObject({ code: 'AUTO_REVIEW_DENIED' })
+    expect(adapter.requests).toHaveLength(1)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it('does not retry an invalid low-risk denial', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('{"risk":"low","decision":"deny"}'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'low-deny')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('low-deny-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+    expect(adapter.requests).toHaveLength(1)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
   it('reuses logged grants and records only a changed configuration', async () => {
     const { ctx, adapter, auto } = await harness([
       decisionChunks('{"risk":"low","decision":"allow"}'),
@@ -1259,8 +1306,8 @@ describe('native review request', () => {
 
   it('fails after one retry when both reviewer responses are malformed', async () => {
     const { ctx, adapter } = await harness([
-      decisionChunks('not json'),
-      decisionChunks('{"risk":"low","decision":"deny"}'),
+      decisionChunks('SENSITIVE_MARKER not json'),
+      decisionChunks('SENSITIVE_MARKER {"risk":"low","decision":"deny"}'),
     ])
     const probe = registerProbe(ctx)
     const { session, agent } = await autoSession(ctx, 'malformed-twice')
@@ -1278,6 +1325,7 @@ describe('native review request', () => {
     expect(probe.runs()).toBe(0)
     expect(adapter.requests).toHaveLength(2)
     expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(1)
+    expect(JSON.stringify(session.snapshotEvents())).not.toContain('SENSITIVE_MARKER')
   })
 
   it('presents non-sensitive message drafts as low-risk review-only actions', async () => {
@@ -1405,7 +1453,7 @@ describe('native review request', () => {
       ],
     ]
     const { ctx, adapter } = await harness(invalidResponses.flatMap((response, index) => (
-      (index >= 1 && index <= 19) || index === 22 ? [response, response] : [response]
+      (index >= 1 && index <= 19 && index !== 5 && index !== 6 && index !== 7) || index === 22 ? [response, response] : [response]
     )))
     const probe = registerProbe(ctx)
     const cases = invalidResponses.map((_, index) => `invalid-${String(index)}`)
@@ -1421,6 +1469,7 @@ describe('native review request', () => {
       const callId = brandString<ToolCallId>(`${id}-call`)
       appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
       appendNativeCall(session, callId, 'probe', '{}')
+      setApprovalPolicy(session, 'never')
       const result = await executeToolFixture(ctx, {
         signal: new AbortController().signal,
         callId,
@@ -1429,7 +1478,11 @@ describe('native review request', () => {
         agent,
       })
       if (!result.isError) throw new Error(`${id} executed`)
-      expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+      if (result.error.info?.code === 'AUTO_REVIEW_DENIED') {
+        expect(result.error.info).toMatchObject({ code: 'AUTO_REVIEW_DENIED' })
+      } else {
+        expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+      }
       messages.push(result.error.message)
       requestCounts.push(adapter.requests.length)
     }
@@ -1439,12 +1492,14 @@ describe('native review request', () => {
     expect(messages[1]).toBe(`${prefix}auto-review: reviewer output must be one JSON object`)
     expect(messages[12]).toBe(`${prefix}auto-review: reviewer output repeats a JSON member`)
     expect(messages[20]).toBe(`${prefix}auto-review: reviewer ended with max-tokens`)
-    for (const message of messages) expect(message.startsWith(prefix)).toBe(true)
+    for (const message of messages) {
+      if (!message.includes('Auto review rejected tool')) expect(message.startsWith(prefix)).toBe(true)
+    }
     expect(probe.runs()).toBe(0)
     let expectedRequests = 0
     const expectedCounts = [0]
     for (const [index] of invalidResponses.entries()) {
-      expectedRequests += index === 0 || index === 20 || index === 21 ? 1 : 2
+      expectedRequests += index === 0 || index === 5 || index === 6 || index === 7 || index === 20 || index === 21 ? 1 : 2
       expectedCounts.push(expectedRequests)
     }
     expect(requestCounts).toEqual(expectedCounts)

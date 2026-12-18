@@ -701,6 +701,9 @@ function parseDecision(text: string): AutoReviewDecision {
   }
   const risk = record['risk']
   const decision = record['decision']
+  if (risk === 'high' && decision === 'allow') {
+    return { risk: 'high', decision: 'deny', reason: 'auto-review: reviewer returned high risk with an invalid allow decision' }
+  }
   if (keys.length === 2 && decision === 'allow' && (risk === 'low' || risk === 'medium')) {
     return { risk, decision }
   }
@@ -713,6 +716,12 @@ function parseDecision(text: string): AutoReviewDecision {
     && Object.hasOwn(record, 'reason')
     && typeof record['reason'] === 'string') {
     return { risk, decision, reason: record['reason'] }
+  }
+  if (keys.length === 2 && risk === 'low' && decision === 'deny') {
+    throw new HarnessError('auto-review: reviewer output has an invalid low-risk denial', 'AUTO_REVIEW_INVALID_DECISION')
+  }
+  if (keys.length === 3 && decision === 'allow' && (risk === 'low' || risk === 'medium') && Object.hasOwn(record, 'reason')) {
+    throw new HarnessError('auto-review: reviewer output has a reason on an allow decision', 'AUTO_REVIEW_INVALID_DECISION')
   }
   throw new ReviewProtocolError('auto-review: reviewer output does not match the risk/decision protocol')
 }
