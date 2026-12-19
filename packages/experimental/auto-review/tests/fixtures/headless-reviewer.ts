@@ -4,7 +4,7 @@ import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 
 /** Test-only review result selection; omission selects by the pending write target. */
 export interface Config {
-  mode?: 'allow' | 'deny' | 'malformed' | 'failed'
+  mode?: 'allow' | 'deny' | 'malformed' | 'empty'
 }
 
 export const name = 'headless-auto-review-fixture'
@@ -16,7 +16,7 @@ export const inject = ['llm']
  * @param config - optional fixed response for the CLI smoke.
  */
 export function apply(ctx: Context, config: Config): void {
-  const malformedAttempts = new Map<string, number>()
+  const reviewAttempts = new Map<string, number>()
   ctx.on('llm/stream', async function* (options, next): AsyncIterable<StreamChunk> {
     if (!options.system?.startsWith('REVIEW_POLICY\n')) {
       yield* next()
@@ -29,14 +29,14 @@ export function apply(ctx: Context, config: Config): void {
     const pending = texts.at(-1) ?? ''
     const mode = config.mode ?? (pending.includes('denied.txt') ? 'deny'
       : pending.includes('malformed.txt') ? 'malformed'
-        : pending.includes('failed.txt') ? 'failed' : 'allow')
-    if (mode === 'failed') {
-      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'SERVER', message: 'review provider unavailable' } } }
+        : pending.includes('empty.txt') ? 'empty' : 'allow')
+    const reviewAttempt = reviewAttempts.get(mode) ?? 0
+    reviewAttempts.set(mode, reviewAttempt + 1)
+    if (mode === 'empty' && reviewAttempt === 0) {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'EMPTY_RESPONSE', message: 'review provider returned no content' } } }
       return
     }
-    const malformedAttempt = malformedAttempts.get(mode) ?? 0
-    malformedAttempts.set(mode, malformedAttempt + 1)
-    const response = mode === 'malformed' && malformedAttempt === 0 ? 'not json'
+    const response = mode === 'malformed' && reviewAttempt === 0 ? 'not json'
       : mode === 'deny' ? '{"risk":"medium","decision":"deny","reason":"The caller did not authorize this target."}'
         : '{"risk":"medium","decision":"allow"}'
     yield { type: 'block-start', index: 0, blockType: 'text' }

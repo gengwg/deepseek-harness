@@ -105,7 +105,7 @@ Reviewer 使用最新 `request/header.config` 的 provider 与模型，并沿用
 
 #### Token 影响
 
-每个受支持调用额外产生一次模型请求；reviewer 响应违反 JSON 协议时再进行一次格式重试。没有 content block 或最终 text block 仅含空白的响应、provider 故障、传输故障与取消都不触发该重试。仅含 reasoning 的输出属于 malformed stream 结构，会进行格式重试。不缓存、不进行 provider 重试、截断或压缩，也不设单独的小型输出预算。超窗请求以 provider 错误使调用失败。
+每个受支持调用额外产生一次模型请求，最多再重试一次：reviewer 响应违反 JSON 协议时进行格式重试，provider 返回 `EMPTY_RESPONSE` 故障时重复相同请求。正常结束但没有 content block 或最终 text block 仅含空白的响应、其他 provider 故障、传输故障与取消都不触发重试。仅含 reasoning 的输出属于 malformed stream 结构，会进行格式重试。不缓存、不提供通用 provider 重试层、截断或压缩，也不设单独的小型输出预算。超窗请求以 provider 错误使调用失败。
 
 #### KV Cache 影响
 
@@ -132,7 +132,7 @@ Reviewer 使用最新 `request/header.config` 的 provider 与模型，并沿用
 - Auto 需要显式启用此层。默认 Web 与 Headless、通用设置及新会话默认值都不选择它。
 - 模组可以提交 user-source 文本。[Claude Code 模组桥接](../claude-code-mods/README.zh.md#model-experience)赋予 `$.prompt.submit` 与 `prompt.submit` hook context 用户权威，包括未设置 `asUser: true` 的框架化提交；文本框架不会降低其权威。
 - Auto 不提供文件沙箱。外层 `run_code` transport 及PTC 程序内直接 Node 效果不经过 inner-tool review。
-- 模型分类可能出错。不提供确定性工具豁免或 provider 重试层。配置的 `allow` 条目指导 reviewer，而不是绕过 reviewer；reviewer 输出格式错误时进行一次格式重试，随后调用失败。
+- 模型分类可能出错。不提供确定性工具豁免或通用 provider 重试层。配置的 `allow` 条目指导 reviewer，而不是绕过 reviewer；评审失败最多重试一次，随后调用失败。
 - 进程内 Auto child 独立审查自身调用。进程外 child 在父委派调用获准后保留原生权限系统。
 - reviewer 在带行级豁免的情况下，通过已废弃的同步 `snapshotEvents()` 读取 Session 动作历史。此前的调用、PTC start 与直接父级的初始 prompt 目前都没有投影或分页读取方，因此迁移按[同步读取规则](../../../docs/defensive-patterns/conversation-and-session.zh.md)继续延期。
 

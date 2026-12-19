@@ -15,6 +15,7 @@ import LlmRuntime, {
   createToolResultMessage,
   createUserMessage,
   LlmAdapter,
+  LlmError,
   type ToolCallId,
   type ContentBlock,
   type GenerateOptions,
@@ -1142,6 +1143,92 @@ describe('native review request', () => {
     expect(result.error.message).toContain('auto-review: reviewer emitted no content')
     expect(adapter.requests).toHaveLength(1)
     expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it('retries one provider empty response with an identical request', async () => {
+    const emptyResponse: ReviewScript = [
+      {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: { code: 'EMPTY_RESPONSE', message: 'model returned a completed response with no content' },
+        },
+      },
+    ]
+    const { ctx, adapter } = await harness([
+      emptyResponse,
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'provider-empty-response')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('provider-empty-response-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests).toHaveLength(2)
+    expect(adapter.requests[1]).toEqual(adapter.requests[0])
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+  })
+
+  it('fails after one retry when both provider responses are empty', async () => {
+    const emptyResponse: ReviewScript = [
+      {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: { code: 'EMPTY_RESPONSE', message: 'model returned a completed response with no content' },
+        },
+      },
+    ]
+    const { ctx, adapter } = await harness([emptyResponse, emptyResponse])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'provider-empty-twice')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('provider-empty-twice-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+    expect(adapter.requests).toHaveLength(2)
+    expect(adapter.requests[1]).toEqual(adapter.requests[0])
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it('does not retry a synchronous middleware empty-response failure', async () => {
+    const { ctx } = await harness([])
+    const probe = registerProbe(ctx)
+    let middlewareCalls = 0
+    ctx.on('llm/stream', () => {
+      middlewareCalls += 1
+      throw new LlmError('middleware failed before the provider response', 'EMPTY_RESPONSE')
+    })
+    const { session, agent } = await autoSession(ctx, 'middleware-empty-response')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('middleware-empty-response-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+    expect(middlewareCalls).toBe(1)
     expect(probe.runs()).toBe(0)
   })
 
