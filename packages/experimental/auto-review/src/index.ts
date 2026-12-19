@@ -1,8 +1,8 @@
 /**
  * LLM-backed authorization gate for the current-session-only Auto permission
  * preset. Every native call and every started PTC inner call is reviewed before
- * its body, with one retry for malformed reviewer output; the outer `run_code`
- * transport is deliberately excluded.
+ * its body, with one retry for malformed reviewer output or an empty provider
+ * response; the outer `run_code` transport is deliberately excluded.
  * Under the `ask` approval policy a reviewer denial asks the user; under
  * `never` it is final.
  *
@@ -33,6 +33,7 @@ import type {} from '@deepseek-ai/dsh-agent-instructions'
 import {
   BlockAssembler,
   HarnessError,
+  LlmError,
   type ContentBlock,
   type GenerateOptions,
   type MessageSource,
@@ -767,7 +768,10 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
       finished = true
       if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
         const { code, message } = chunk.reason.failure
-        throw new Error(`auto-review: reviewer ended with ${chunk.reason.kind} ${code}: ${message}`)
+        throw LlmError.fromFailure({
+          ...chunk.reason.failure,
+          message: `auto-review: reviewer ended with ${chunk.reason.kind} ${code}: ${message}`,
+        })
       }
       if (chunk.reason.kind !== 'stop') {
         throw new Error(`auto-review: reviewer ended with ${chunk.reason.kind}`)
@@ -820,9 +824,13 @@ async function classifyRisk(
     purpose: 'auto-review',
     signal,
   })
+  const stream = ctx.llm.stream(options)
   try {
-    return await readDecision(ctx.llm.stream(options))
+    return await readDecision(stream)
   } catch (error) {
+    if (error instanceof LlmError && error.code === 'EMPTY_RESPONSE' && !isAborted(signal)) {
+      return readDecision(ctx.llm.stream(options))
+    }
     if (!(error instanceof ReviewProtocolError) || isAborted(signal)) throw error
     appendPluginRecord(agent.session, 'plugin:auto-review/retry', { reason: error.retryReason })
     return readDecision(ctx.llm.stream(deepFreeze({

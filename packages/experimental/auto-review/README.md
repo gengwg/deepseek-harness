@@ -105,7 +105,7 @@ The reviewer uses the latest `request/header.config` provider and model with the
 
 #### Token effect
 
-One additional model request per supported call, plus one formatting retry when the reviewer response violates the JSON protocol. Responses with no content blocks or only whitespace in the final text block, provider failures, transport failures, and cancellation do not trigger that retry. Reasoning-only output is malformed stream structure and does get the formatting retry. There is no caching, provider retry, truncation, compaction, or separate small output budget. An oversized request fails the call with the provider error.
+One additional model request per supported call, plus at most one retry: a formatting retry when the reviewer response violates the JSON protocol, or an identical request after a provider `EMPTY_RESPONSE` failure. Successful responses with no content blocks or only whitespace in the final text block, all other provider failures, transport failures, and cancellation do not trigger a retry. Reasoning-only output is malformed stream structure and does get the formatting retry. There is no caching, general provider retry layer, truncation, compaction, or separate small output budget. An oversized request fails the call with the provider error.
 
 #### KV Cache effect
 
@@ -132,7 +132,7 @@ The denial appends an ordinary tool result; it does not rewrite earlier context 
 - Auto requires this layer explicitly enabled. Default Web and Headless, General settings, and new-session defaults do not select it.
 - Mods can submit user-sourced text. The [Claude Code mods bridge](../claude-code-mods/README.md#model-experience) gives both `$.prompt.submit` and `prompt.submit` hook context user authority, including framed submissions without `asUser: true`; text framing does not reduce that authority.
 - Auto provides no file sandbox. The outer `run_code` transport and direct Node effects inside a PTC program do not pass through inner-tool review.
-- Model classification can be wrong. There are no deterministic tool exemptions or provider retry layer. Configured `allow` entries guide the reviewer rather than bypassing it; malformed reviewer output gets one formatting retry before the call fails.
+- Model classification can be wrong. There are no deterministic tool exemptions or general provider retry layer. Configured `allow` entries guide the reviewer rather than bypassing it; a failed review gets at most one retry before the call fails.
 - In-process Auto children review their own calls. Out-of-process children retain their native permission systems after the parent delegation call is allowed.
 - The reviewer reads the Session action history through the deprecated synchronous `snapshotEvents()` reader under a line-scoped waiver. Prior calls, PTC starts, and the direct parent's initial prompt have no projection or paged reader yet, so the migration stays deferred under the [synchronous-read rules](../../../docs/defensive-patterns/conversation-and-session.md).
 
