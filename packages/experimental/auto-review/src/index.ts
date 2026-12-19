@@ -769,7 +769,7 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
   return parseDecision(final.text)
 }
 
-/** Review one frozen pending action with the resolved policy and current LLM route. */
+/** Review a frozen pending action using the resolved policy and current model route. */
 async function classifyRisk(
   ctx: Context,
   agent: Agent,
