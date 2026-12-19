@@ -101,11 +101,11 @@ Reviewer 以固定策略作为 system prompt，随后依次发送：一条仅含
 
 #### 模型看到什么
 
-Reviewer 使用最新 `request/header.config` 的 provider 与模型，并沿用 shipped adapter 默认 reasoning。固定 `REVIEW_POLICY` 替代恰好一个动作的人工审批：allow 后立即以 Full access 执行。可选 `allow` 配置为 medium-risk 动作类别添加最多 50 项部署所有者 grant，合计最多 64 KiB UTF-8 文本，每项保留精确的 target、scope 与排除条件；默认空列表不改变固定策略，grant 永不授权 high-risk 动作。评审前，集成在列表变化时将其作为可忽略的 `plugin:auto-review/grants` 记录保留，因此记录保留期间可以重建请求；格式迁移仅尽力保留 plugin 记录，丢失后下一次评审会重新记录当前配置。格式重试前，集成同样追加仅含稳定 `malformed-json` 原因码的可忽略 `plugin:auto-review/retry` 记录，因此可以重建变化后的重试指令。prompt 与响应本身不持久化。这些 user 消息只包含上文列出的保留事实。响应为一个严格 JSON text 对象，包含 `risk` 与 `decision`；deny 可附字符串 `reason`。Reasoning blocks 可以位于这唯一 text block 之前。只有 `low + allow`、`medium + allow/deny` 和 `high + deny` 合法。
+Reviewer 使用最新 `request/header.config` 的 provider 与模型，并沿用 shipped adapter 默认 reasoning。基础 `REVIEW_POLICY` 替代恰好一个动作的人工审批：allow 后立即以 Full access 执行。可选 `allow` 配置为 medium-risk 动作类别添加最多 50 项部署所有者的持久 grant 与最多 64 KiB UTF-8 文本，每项保留精确的 target、scope 与排除条件；默认空列表不改变基础策略，grant 永不授权 high-risk 动作；其文本要求 reviewer 保留所有显式 user 限制、direct-parent 范围收窄与未解决冲突。评审前，集成在列表变化时将其作为可忽略的 `plugin:auto-review/grants` 记录保留，因此记录保留期间可以重建请求；格式迁移仅尽力保留 plugin 记录，丢失后下一次评审会重新记录当前配置。格式重试前，集成同样追加仅含稳定原因码的可忽略 `plugin:auto-review/retry` 记录：无效 JSON 决策为 `malformed-json`，无效 block 结构为 `malformed-stream`，因此可以重建变化后的重试指令。prompt 与响应本身不持久化。这些 user 消息只包含上文列出的保留事实。响应为一个严格 JSON text 对象，包含 `risk` 与 `decision`；deny 可附字符串 `reason`。Reasoning blocks 可以位于这唯一 text block 之前。有效输出为 `low + allow`、`medium + allow/deny` 和 `high + deny`。`high + allow` 会转为拒绝且不重试；`never` 下最终拒绝，`ask` 下遵循正常用户审批路径。可读但无效的 allow 或 deny 决策会失败且不重试；JSON 与 stream 结构格式错误各进行一次格式重试。
 
 #### Token 影响
 
-每个受支持调用额外产生一次模型请求；reviewer 响应违反 JSON 协议时再进行一次格式重试。空响应、provider 故障、传输故障与取消都不触发该重试。不缓存、不进行 provider 重试、截断或压缩，也不设单独的小型输出预算。超窗请求以 provider 错误使调用失败。
+每个受支持调用额外产生一次模型请求；reviewer 响应违反 JSON 协议时再进行一次格式重试。没有 content block 或最终 text block 仅含空白的响应、provider 故障、传输故障与取消都不触发该重试。仅含 reasoning 的输出属于 malformed stream 结构，会进行格式重试。不缓存、不进行 provider 重试、截断或压缩，也不设单独的小型输出预算。超窗请求以 provider 错误使调用失败。
 
 #### KV Cache 影响
 
