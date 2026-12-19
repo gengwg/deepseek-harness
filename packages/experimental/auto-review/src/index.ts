@@ -706,7 +706,7 @@ function parseDecision(text: string): AutoReviewDecision {
   const record = value as Record<string, unknown>
   const keys = Object.keys(record)
   if (topLevelMemberCount(text) !== keys.length) {
-    throw new ReviewProtocolError('auto-review: reviewer output repeats a JSON member')
+    throw new HarnessError('auto-review: reviewer output repeats a JSON member', 'AUTO_REVIEW_DUPLICATE_MEMBER')
   }
   const risk = record['risk']
   const decision = record['decision']
@@ -731,6 +731,9 @@ function parseDecision(text: string): AutoReviewDecision {
   }
   if (keys.length === 3 && decision === 'allow' && (risk === 'low' || risk === 'medium') && Object.hasOwn(record, 'reason')) {
     throw new HarnessError('auto-review: reviewer output has a reason on an allow decision', 'AUTO_REVIEW_INVALID_DECISION')
+  }
+  if (Object.hasOwn(record, 'decision')) {
+    throw new HarnessError('auto-review: reviewer output has an invalid decision', 'AUTO_REVIEW_INVALID_DECISION')
   }
   throw new ReviewProtocolError('auto-review: reviewer output does not match the risk/decision protocol')
 }

@@ -1336,6 +1336,52 @@ describe('native review request', () => {
     expect(probe.runs()).toBe(1)
   })
 
+  it('does not retry a duplicate high-risk allow member', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('{"risk":"high","decision":"allow","risk":"low"}'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'duplicate-high-allow')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('duplicate-high-allow-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+    expect(adapter.requests).toHaveLength(1)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it('does not retry an invalid allow with an extra key', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('{"risk":"medium","decision":"allow","note":"not authorized"}'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ])
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, 'invalid-allow-extra-key')
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('invalid-allow-extra-key-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    if (!result.isError) throw new Error('reviewed call executed')
+    expect(result.error.info).toEqual({ name: 'AutoReviewFailedError', code: 'AUTO_REVIEW_FAILED' })
+    expect(adapter.requests).toHaveLength(1)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
   it('fails closed for a malformed stored grant record', async () => {
     const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['valid grant'] })
     const probe = registerProbe(ctx)
@@ -1504,7 +1550,7 @@ describe('native review request', () => {
       ],
     ]
     const { ctx, adapter } = await harness(invalidResponses.flatMap((response, index) => (
-      (index >= 1 && index <= 19 && (index < 5 || index > 11)) || index === 22 ? [response, response] : [response]
+      (index >= 1 && index <= 19 && (index < 4 || index > 12)) || index === 22 ? [response, response] : [response]
     )))
     const probe = registerProbe(ctx)
     const cases = invalidResponses.map((_, index) => `invalid-${String(index)}`)
@@ -1550,7 +1596,7 @@ describe('native review request', () => {
     let expectedRequests = 0
     const expectedCounts = [0]
     for (const [index] of invalidResponses.entries()) {
-      expectedRequests += index === 0 || (index >= 5 && index <= 11) || index === 20 || index === 21 ? 1 : 2
+      expectedRequests += index === 0 || (index >= 4 && index <= 12) || index === 20 || index === 21 ? 1 : 2
       expectedCounts.push(expectedRequests)
     }
     expect(requestCounts).toEqual(expectedCounts)
