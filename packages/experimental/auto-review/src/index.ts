@@ -169,15 +169,28 @@ export const name = 'experimental-auto-review'
 /** Complete host services required before Auto may be advertised. */
 export const inject = ['approval', 'llm', 'permissionPresets', 'sessions', 'tools', 'workingDirectory']
 
+const MAX_GRANT_COUNT = 50
+const MAX_GRANT_BYTES = 64 * 1024
+
+/** Bound the complete deployment-owned grant list included in each reviewer prompt. */
+function validGrants(allow: readonly string[]): boolean {
+  if (allow.length > MAX_GRANT_COUNT) return false
+  const bytes = allow.reduce((total, rule) => total + Buffer.byteLength(rule, 'utf8'), 0)
+  return bytes <= MAX_GRANT_BYTES
+}
+
 /** Deployment-owned persistent grants for the reviewer. */
 export interface Config {
-  /** Medium-risk action classes the deployment owner authorized; high-risk actions remain denied. */
+  /** Up to 50 medium-risk action classes and 64 KiB of UTF-8 text; high-risk actions remain denied. */
   allow: string[]
 }
 
 /** Loader configuration and defaults. */
 export const Config: z<Config> = z.object({
-  allow: z.array(z.string().min(1)).default([]),
+  allow: z.transform(z.array(z.string().min(1)), (value) => {
+    if (!validGrants(value)) throw new z.ValidationError('expected at most 50 grants and 64 KiB of UTF-8 text', {})
+    return value
+  }).default([]),
 })
 
 /** Return JSON text for one immutable logged value. */
@@ -212,7 +225,8 @@ function loggedReviewGrants(events: readonly SessionEvent[]): readonly string[] 
     const record = pluginRecordOf(event)
     if (record?.type !== 'plugin:auto-review/grants') continue
     if (!isRecord(record.data) || !Array.isArray(record.data['allow'])
-      || !record.data['allow'].every((rule): rule is string => typeof rule === 'string' && rule.length > 0)) {
+      || !record.data['allow'].every((rule): rule is string => typeof rule === 'string' && rule.length > 0)
+      || !validGrants(record.data['allow'])) {
       throw new HarnessError('auto-review: a logged grant record is invalid', 'AUTO_REVIEW_INVALID_GRANT_RECORD')
     }
     allow = [...record.data['allow']]
@@ -768,8 +782,10 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
       throw asStreamProtocolError(error)
     }
   })()
-  if (blocks.length === 0) throw new HarnessError('auto-review: reviewer emitted no content', 'AUTO_REVIEW_EMPTY_RESPONSE')
   const final = blocks.at(-1)
+  if (blocks.length === 0 || final?.type === 'text' && final.text.trim() === '') {
+    throw new HarnessError('auto-review: reviewer emitted no content', 'AUTO_REVIEW_EMPTY_RESPONSE')
+  }
   if (final?.type !== 'text' || blocks.slice(0, -1).some(block => block.type !== 'reasoning')) {
     throw new ReviewProtocolError('auto-review: reviewer must emit zero or more reasoning blocks followed by exactly one text block', 'malformed-stream')
   }

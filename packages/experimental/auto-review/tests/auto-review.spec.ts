@@ -295,6 +295,20 @@ async function until(predicate: () => boolean): Promise<void> {
   if (!predicate()) throw new Error('condition did not become true')
 }
 
+describe('persistent grant config', () => {
+  it.each([
+    { name: 'exact entry cap', allow: Array.from({ length: 50 }, (_, index) => `rule ${index}`), valid: true },
+    { name: 'entry cap plus one', allow: Array.from({ length: 51 }, (_, index) => `rule ${index}`), valid: false },
+    { name: 'exact byte cap', allow: ['x'.repeat(65_536)], valid: true },
+    { name: 'byte cap plus one', allow: ['x'.repeat(65_537)], valid: false },
+    { name: 'multibyte exact byte cap', allow: ['😀'.repeat(16_384)], valid: true },
+    { name: 'multibyte byte cap plus one', allow: [`${'😀'.repeat(16_384)}x`], valid: false },
+  ])('validates $name', async ({ allow, valid }) => {
+    const result = await AutoReview.Config['~standard'].validate({ allow })
+    expect(result.issues === undefined).toBe(valid)
+  })
+})
+
 describe('native review request', () => {
   it('uses the latest route and exactly the filtered logged input', async () => {
     const { ctx, adapter } = await harness([
@@ -1103,9 +1117,13 @@ describe('native review request', () => {
     expect(JSON.stringify(session.snapshotEvents())).not.toContain('SENSITIVE_MARKER')
   })
 
-  it('does not retry an empty reviewer response', async () => {
+  it.each([
+    { name: 'zero blocks', response: [{ type: 'finish', reason: { kind: 'stop' } }] as ReviewScript },
+    { name: 'empty text', response: decisionChunks('') },
+    { name: 'whitespace-only text', response: decisionChunks(' \n\t') },
+  ])('does not retry $name', async ({ response }) => {
     const { ctx, adapter } = await harness([
-      [{ type: 'finish', reason: { kind: 'stop' } }],
+      response,
       decisionChunks('{"risk":"low","decision":"allow"}'),
     ])
     const probe = registerProbe(ctx)
@@ -1161,7 +1179,7 @@ describe('native review request', () => {
     ], { presets: PRESETS, defaultPreset: 'workspace-write' }, {
       allow: [
         'Merge a reviewed pull request in the user\'s own repository.',
-        'Run read-only diagnostics on host example.com; any state change stays blocked.',
+        'Run read-only diagnostics on host host.example.test; any state change stays blocked.',
         "Preserve $&, $', and $` literally.",
       ],
     })
@@ -1182,7 +1200,7 @@ describe('native review request', () => {
     for (const request of adapter.requests) {
       expect(request.system).toContain('PERSISTENT_USER_GRANTS')
       expect(request.system).toContain('1. Merge a reviewed pull request in the user\'s own repository.')
-      expect(request.system).toContain('2. Run read-only diagnostics on host example.com; any state change stays blocked.')
+      expect(request.system).toContain('2. Run read-only diagnostics on host host.example.test; any state change stays blocked.')
       expect(request.system).toContain("3. Preserve $&, $', and $` literally.")
       expect(request.system).toContain('These grants never authorize high-risk actions')
       expect(request.system).toContain('Grants supply missing authorization only. Every explicit user restriction, direct-parent scope narrowing, or unresolved conflict still applies and denies.')
@@ -1195,7 +1213,7 @@ describe('native review request', () => {
       data: {
         allow: [
           'Merge a reviewed pull request in the user\'s own repository.',
-          'Run read-only diagnostics on host example.com; any state change stays blocked.',
+          'Run read-only diagnostics on host host.example.test; any state change stays blocked.',
           "Preserve $&, $', and $` literally.",
         ],
       },
@@ -1254,6 +1272,7 @@ describe('native review request', () => {
       decisionChunks('{"risk":"low","decision":"allow"}'),
       decisionChunks('{"risk":"low","decision":"allow"}'),
       decisionChunks('{"risk":"low","decision":"allow"}'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
     ], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['first grant'] })
     const probe = registerProbe(ctx)
     const { session, agent } = await autoSession(ctx, 'persistent-grants-restart')
@@ -1274,14 +1293,22 @@ describe('native review request', () => {
     expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')).toHaveLength(1)
 
     await auto.dispose()
-    const reinstalled = await ctx.plugin(AutoReview, { allow: ['replacement grant'] })
+    const reinstalledSame = await ctx.plugin(AutoReview, { allow: ['first grant'] })
     ctx.permissionPresets.set(session, AUTO_PRESET)
     await execute(3)
+    expect(adapter.requests).toHaveLength(3)
+    expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')).toHaveLength(1)
+
+    await reinstalledSame.dispose()
+    const reinstalled = await ctx.plugin(AutoReview, { allow: ['replacement grant'] })
+    ctx.permissionPresets.set(session, AUTO_PRESET)
+    await execute(4)
 
     const records = session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')
     expect(records).toHaveLength(2)
     expect(records[1]?.data).toEqual({ allow: ['replacement grant'] })
-    expect(probe.runs()).toBe(3)
+    expect(adapter.requests).toHaveLength(4)
+    expect(probe.runs()).toBe(4)
     await reinstalled.dispose()
   })
 
@@ -1389,6 +1416,28 @@ describe('native review request', () => {
     appendPluginRecord(session, 'plugin:auto-review/grants', { allow: [42] } as never)
     appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
     const callId = brandString<ToolCallId>('malformed-grant-record-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
+    appendNativeCall(session, callId, 'probe', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal, callId, name: 'probe', arguments: {}, agent,
+    })
+
+    expectReviewFailure(result, 'auto-review: a logged grant record is invalid')
+    expect(adapter.requests).toHaveLength(0)
+    expect(probe.runs()).toBe(0)
+  })
+
+  it.each([
+    ['too many entries', Array.from({ length: 51 }, (_, index) => `rule ${index}`)],
+    ['too many UTF-8 bytes', [`${'😀'.repeat(16_384)}x`]],
+  ])('fails closed for a stored grant record with %s', async (_name, allow) => {
+    const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['valid grant'] })
+    const probe = registerProbe(ctx)
+    const { session, agent } = await autoSession(ctx, `oversized-grant-record-${_name}`)
+    appendPluginRecord(session, 'plugin:auto-review/grants', { allow })
+    appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>(`oversized-grant-record-call-${_name}`)
     appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'probe', arguments: '{}' }])
     appendNativeCall(session, callId, 'probe', '{}')
 

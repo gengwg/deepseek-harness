@@ -1632,7 +1632,7 @@ export interface Config {
 ```ts config-catalog
 /** Deployment-owned persistent grants for the reviewer. */
 export interface Config {
-  /** Medium-risk action classes the deployment owner authorized; high-risk actions remain denied. */
+  /** Up to 50 medium-risk action classes and 64 KiB of UTF-8 text; high-risk actions remain denied. */
   allow: string[]
 }
 ```
