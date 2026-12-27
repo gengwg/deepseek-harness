@@ -173,6 +173,105 @@ export const inject = ['approval', 'llm', 'permissionPresets', 'sessions', 'tool
 const MAX_GRANT_COUNT = 50
 const MAX_GRANT_BYTES = 64 * 1024
 
+/**
+ * Built-in tools that are deterministically read-only: they never mutate
+ * project state, send messages, or produce side effects. MCP tools are
+ * matched by their full `mcp__<server>__<tool>` name.
+ */
+const DEFAULT_READ_ONLY_TOOLS: string[] = [
+  // Built-in filesystem reads
+  'read',
+  'read_image',
+  'glob',
+  'grep',
+  // Slack read/search/list operations
+  'mcp__slack__slack_read_channel',
+  'mcp__slack__slack_read_thread',
+  'mcp__slack__slack_read_canvas',
+  'mcp__slack__slack_read_file',
+  'mcp__slack__slack_read_list',
+  'mcp__slack__slack_read_list_comments',
+  'mcp__slack__slack_read_user_profile',
+  'mcp__slack__slack_search_public',
+  'mcp__slack__slack_search_public_and_private',
+  'mcp__slack__slack_search_channels',
+  'mcp__slack__slack_search_users',
+  'mcp__slack__slack_search_emojis',
+  'mcp__slack__slack_list_user_channels',
+  'mcp__slack__slack_list_channel_members',
+  'mcp__slack__slack_get_reactions',
+  // GitHub read operations
+  'mcp__github__get_file_contents',
+  'mcp__github__get_commit',
+  'mcp__github__get_latest_release',
+  'mcp__github__get_release_by_tag',
+  'mcp__github__get_tag',
+  'mcp__github__get_label',
+  'mcp__github__get_me',
+  'mcp__github__get_team_members',
+  'mcp__github__get_teams',
+  'mcp__github__issue_read',
+  'mcp__github__pull_request_read',
+  'mcp__github__list_branches',
+  'mcp__github__list_commits',
+  'mcp__github__list_issues',
+  'mcp__github__list_issue_fields',
+  'mcp__github__list_issue_types',
+  'mcp__github__list_pull_requests',
+  'mcp__github__list_releases',
+  'mcp__github__list_repository_collaborators',
+  'mcp__github__list_tags',
+  'mcp__github__search_code',
+  'mcp__github__search_commits',
+  'mcp__github__search_issues',
+  'mcp__github__search_pull_requests',
+  'mcp__github__search_repositories',
+  'mcp__github__search_users',
+  'mcp__github__ui_get',
+  // Grafana read operations
+  'mcp__grafana__search_dashboards',
+  'mcp__grafana__search_folders',
+  'mcp__grafana__get_dashboard_by_uid',
+  'mcp__grafana__get_dashboard_summary',
+  'mcp__grafana__get_dashboard_property',
+  'mcp__grafana__get_dashboard_panel_queries',
+  'mcp__grafana__list_dashboard_versions',
+  'mcp__grafana__list_datasources',
+  'mcp__grafana__get_datasource',
+  'mcp__grafana__check_datasources_health',
+  'mcp__grafana__query_prometheus',
+  'mcp__grafana__query_prometheus_histogram',
+  'mcp__grafana__query_loki_logs',
+  'mcp__grafana__query_loki_patterns',
+  'mcp__grafana__query_loki_stats',
+  'mcp__grafana__list_prometheus_label_names',
+  'mcp__grafana__list_prometheus_label_values',
+  'mcp__grafana__list_prometheus_metric_names',
+  'mcp__grafana__list_prometheus_metric_metadata',
+  'mcp__grafana__list_loki_label_names',
+  'mcp__grafana__list_loki_label_values',
+  'mcp__grafana__alerting_rules_read',
+  'mcp__grafana__alerting_silences_read',
+  'mcp__grafana__alerting_manage_routing',
+  'mcp__grafana__list_alert_groups',
+  'mcp__grafana__get_alert_group',
+  'mcp__grafana__list_oncall_schedules',
+  'mcp__grafana__list_oncall_teams',
+  'mcp__grafana__list_oncall_users',
+  'mcp__grafana__get_current_oncall_users',
+  'mcp__grafana__get_oncall_shift',
+  'mcp__grafana__user_info',
+  'mcp__grafana__generate_deeplink',
+  'mcp__grafana__analyze_loki_labels',
+  // Memory read operations
+  'mcp__memory__mem_search',
+  'mcp__memory__mem_context',
+  'mcp__memory__mem_get_observation',
+  // Web read operations
+  'web_search',
+  'web_fetch',
+]
+
 /** Bound the complete deployment-owned grant list included in each reviewer prompt. */
 function validGrants(allow: readonly string[]): boolean {
   if (allow.length > MAX_GRANT_COUNT) return false
@@ -184,6 +283,8 @@ function validGrants(allow: readonly string[]): boolean {
 export interface Config {
   /** Up to 50 medium-risk action classes and 64 KiB of UTF-8 text; high-risk actions remain denied. */
   allow: string[]
+  /** Tool names that bypass the LLM reviewer entirely. Only genuinely read-only tools belong here. */
+  readOnlyTools: string[]
 }
 
 /** Loader configuration and defaults. */
@@ -192,6 +293,7 @@ export const Config: z<Config> = z.object({
     if (!validGrants(value)) throw new z.ValidationError('expected at most 50 grants and 64 KiB of UTF-8 text', {})
     return value
   }).default([]),
+  readOnlyTools: z.array(z.string().min(1)).default(DEFAULT_READ_ONLY_TOOLS),
 })
 
 /** Return JSON text for one immutable logged value. */
@@ -896,6 +998,13 @@ export function apply(ctx: Context, config: Config): void {
       }
       if (!accepting || lifecycle.signal.aborted) {
         return { kind: 'cancel' }
+      }
+
+      // Deterministic read-only bypass: skip the LLM reviewer entirely for
+      // tools that are known to be read-only. This avoids both the LLM call
+      // and the snapshotAutoReview pending-root lookup that can fail.
+      if (config.readOnlyTools.includes(exec.name)) {
+        return next()
       }
 
       const completed = Promise.withResolvers<void>()

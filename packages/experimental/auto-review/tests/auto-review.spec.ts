@@ -139,7 +139,7 @@ function reasoningDecisionChunks(text: string): StreamChunk[] {
 async function harness(
   script: ReviewScript[],
   permissionConfig: NonNullable<Parameters<typeof PermissionPresetService.Config>[0]> = { presets: PRESETS, defaultPreset: 'workspace-write' },
-  autoConfig: AutoReview.Config = { allow: [] },
+  autoConfig: AutoReview.Config = { allow: [], readOnlyTools: [] },
 ): Promise<{ ctx: Context; adapter: RecordingAdapter; auto: PluginFiber }> {
   const ctx = new Context()
   provideWorkingDirectoryFixture(ctx)
@@ -1269,6 +1269,7 @@ describe('native review request', () => {
         'Run read-only diagnostics on host host.example.test; any state change stays blocked.',
         "Preserve $&, $', and $` literally.",
       ],
+      readOnlyTools: [],
     })
     const probe = registerProbe(ctx)
     const { session, agent } = await autoSession(ctx, 'persistent-grants')
@@ -1360,7 +1361,7 @@ describe('native review request', () => {
       decisionChunks('{"risk":"low","decision":"allow"}'),
       decisionChunks('{"risk":"low","decision":"allow"}'),
       decisionChunks('{"risk":"low","decision":"allow"}'),
-    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['first grant'] })
+    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['first grant'], readOnlyTools: [] })
     const probe = registerProbe(ctx)
     const { session, agent } = await autoSession(ctx, 'persistent-grants-restart')
     appendHeader(session, [{ name: 'probe', description: 'probe', parameters: { type: 'object' } }])
@@ -1380,14 +1381,14 @@ describe('native review request', () => {
     expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')).toHaveLength(1)
 
     await auto.dispose()
-    const reinstalledSame = await ctx.plugin(AutoReview, { allow: ['first grant'] })
+    const reinstalledSame = await ctx.plugin(AutoReview, { allow: ['first grant'], readOnlyTools: [] })
     ctx.permissionPresets.set(session, AUTO_PRESET)
     await execute(3)
     expect(adapter.requests).toHaveLength(3)
     expect(session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/grants')).toHaveLength(1)
 
     await reinstalledSame.dispose()
-    const reinstalled = await ctx.plugin(AutoReview, { allow: ['replacement grant'] })
+    const reinstalled = await ctx.plugin(AutoReview, { allow: ['replacement grant'], readOnlyTools: [] })
     ctx.permissionPresets.set(session, AUTO_PRESET)
     await execute(4)
 
@@ -1497,7 +1498,7 @@ describe('native review request', () => {
   })
 
   it('fails closed for a malformed stored grant record', async () => {
-    const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['valid grant'] })
+    const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['valid grant'], readOnlyTools: [] })
     const probe = registerProbe(ctx)
     const { session, agent } = await autoSession(ctx, 'malformed-grant-record')
     appendPluginRecord(session, 'plugin:auto-review/grants', { allow: [42] } as never)
@@ -1519,7 +1520,7 @@ describe('native review request', () => {
     ['too many entries', Array.from({ length: 51 }, (_, index) => `rule ${index}`)],
     ['too many UTF-8 bytes', [`${'😀'.repeat(16_384)}x`]],
   ])('fails closed for a stored grant record with %s', async (_name, allow) => {
-    const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['valid grant'] })
+    const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, { allow: ['valid grant'], readOnlyTools: [] })
     const probe = registerProbe(ctx)
     const { session, agent } = await autoSession(ctx, `oversized-grant-record-${_name}`)
     appendPluginRecord(session, 'plugin:auto-review/grants', { allow })
@@ -2687,5 +2688,204 @@ describe('logged-fact failures', () => {
 
     expect(probe.runs()).toBe(0)
     expect(adapter.requests).toHaveLength(0)
+  })
+})
+
+describe('deterministic read-only bypass', () => {
+  it('skips the LLM reviewer entirely for read-only tools', async () => {
+    const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, {
+      allow: [],
+      readOnlyTools: ['read', 'grep', 'glob'],
+    })
+    const probe = registerProbe(ctx, 'read')
+    const { session, agent } = await autoSession(ctx, 'readonly-bypass')
+    appendHeader(session, [{ name: 'read', description: 'read a file', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('readonly-bypass-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'read', arguments: '{"path":"foo.ts"}' }])
+    appendNativeCall(session, callId, 'read', '{"path":"foo.ts"}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal,
+      callId,
+      name: 'read',
+      arguments: { path: 'foo.ts' },
+      agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests).toHaveLength(0)
+  })
+
+  it('skips the pending-root lookup for read-only tools', async () => {
+    const { ctx, adapter } = await harness([], { presets: PRESETS, defaultPreset: 'workspace-write' }, {
+      allow: [],
+      readOnlyTools: ['read'],
+    })
+    const probe = registerProbe(ctx, 'read')
+    const { session, agent } = await autoSession(ctx, 'readonly-no-root')
+    appendHeader(session, [{ name: 'read', description: 'read a file', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('readonly-no-root-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'read', arguments: '{}' }])
+    appendNativeCall(session, callId, 'read', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal,
+      callId,
+      name: 'read',
+      arguments: {},
+      agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests).toHaveLength(0)
+  })
+
+  it('still invokes review for write tools', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, {
+      allow: [],
+      readOnlyTools: ['read'],
+    })
+    const probe = registerProbe(ctx, 'write')
+    const { session, agent } = await autoSession(ctx, 'write-still-reviewed')
+    appendHeader(session, [{ name: 'write', description: 'write a file', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('write-still-reviewed-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'write', arguments: '{"path":"foo.ts"}' }])
+    appendNativeCall(session, callId, 'write', '{"path":"foo.ts"}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal,
+      callId,
+      name: 'write',
+      arguments: { path: 'foo.ts' },
+      agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests).toHaveLength(1)
+  })
+
+  it('still invokes review for unknown tools', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('{"risk":"medium","decision":"deny"}'),
+    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, {
+      allow: [],
+      readOnlyTools: ['read'],
+    })
+    const probe = registerProbe(ctx, 'bash')
+    const { session, agent } = await autoSession(ctx, 'unknown-still-reviewed')
+    setApprovalPolicy(session, 'never')
+    appendHeader(session, [{ name: 'bash', description: 'run a command', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('unknown-still-reviewed-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'bash', arguments: '{"command":"ls"}' }])
+    appendNativeCall(session, callId, 'bash', '{"command":"ls"}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal,
+      callId,
+      name: 'bash',
+      arguments: { command: 'ls' },
+      agent,
+    })
+
+    expect(result.isError).toBe(true)
+    expect(probe.runs()).toBe(0)
+    expect(adapter.requests).toHaveLength(1)
+  })
+
+  it('still invokes review for tools merely containing get', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('{"risk":"medium","decision":"deny"}'),
+    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, {
+      allow: [],
+      readOnlyTools: ['read'],
+    })
+    const probe = registerProbe(ctx, 'mcp__slack__slack_get_file_upload_url')
+    const { session, agent } = await autoSession(ctx, 'get-prefix-still-reviewed')
+    setApprovalPolicy(session, 'never')
+    appendHeader(session, [{ name: 'mcp__slack__slack_get_file_upload_url', description: 'get upload URL', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('get-prefix-still-reviewed-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'mcp__slack__slack_get_file_upload_url', arguments: '{}' }])
+    appendNativeCall(session, callId, 'mcp__slack__slack_get_file_upload_url', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal,
+      callId,
+      name: 'mcp__slack__slack_get_file_upload_url',
+      arguments: {},
+      agent,
+    })
+
+    expect(result.isError).toBe(true)
+    expect(probe.runs()).toBe(0)
+    expect(adapter.requests).toHaveLength(1)
+  })
+
+  it('malformed JSON retry still works with bypass configured', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('SENSITIVE_MARKER malformed reviewer output'),
+      decisionChunks('{"risk":"low","decision":"allow"}'),
+    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, {
+      allow: [],
+      readOnlyTools: ['read'],
+    })
+    const probe = registerProbe(ctx, 'write')
+    const { session, agent } = await autoSession(ctx, 'retry-with-bypass')
+    appendHeader(session, [{ name: 'write', description: 'write a file', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('retry-with-bypass-call')
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'write', arguments: '{}' }])
+    appendNativeCall(session, callId, 'write', '{}')
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal,
+      callId,
+      name: 'write',
+      arguments: {},
+      agent,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(probe.runs()).toBe(1)
+    expect(adapter.requests).toHaveLength(2)
+    expect(adapter.requests[1]?.system).toContain('previous response')
+    const retryRecords = session.snapshotEvents().map(pluginRecordOf).filter(record => record?.type === 'plugin:auto-review/retry')
+    expect(retryRecords).toHaveLength(1)
+    expect(retryRecords[0]?.data).toEqual({ reason: 'malformed-json' })
+    expect(JSON.stringify(session.snapshotEvents())).not.toContain('SENSITIVE_MARKER')
+  })
+
+  it('still invokes review for grafana_api_request with method DELETE', async () => {
+    const { ctx, adapter } = await harness([
+      decisionChunks('{"risk":"high","decision":"deny","reason":"destructive operation"}'),
+    ], { presets: PRESETS, defaultPreset: 'workspace-write' }, {
+      allow: [],
+      readOnlyTools: ['read'],
+    })
+    const probe = registerProbe(ctx, 'mcp__grafana__grafana_api_request')
+    const { session, agent } = await autoSession(ctx, 'grafana-api-delete')
+    setApprovalPolicy(session, 'never')
+    appendHeader(session, [{ name: 'mcp__grafana__grafana_api_request', description: 'HTTP request to Grafana API', parameters: { type: 'object' } }])
+    const callId = brandString<ToolCallId>('grafana-api-delete-call')
+    const rawArgs = '{"endpoint":"/api/dashboards/uid/abc","method":"DELETE"}'
+    appendAssistant(session, [{ type: 'tool-call', id: callId, name: 'mcp__grafana__grafana_api_request', arguments: rawArgs }])
+    appendNativeCall(session, callId, 'mcp__grafana__grafana_api_request', rawArgs)
+
+    const result = await executeToolFixture(ctx, {
+      signal: new AbortController().signal,
+      callId,
+      name: 'mcp__grafana__grafana_api_request',
+      arguments: { endpoint: '/api/dashboards/uid/abc', method: 'DELETE' },
+      agent,
+    })
+
+    // grafana_api_request is NOT in readOnlyTools, so it goes through review and gets denied
+    expect(result.isError).toBe(true)
+    expect(result.error?.info).toMatchObject({ code: 'AUTO_REVIEW_DENIED' })
+    expect(probe.runs()).toBe(0)
+    expect(adapter.requests).toHaveLength(1)
   })
 })
