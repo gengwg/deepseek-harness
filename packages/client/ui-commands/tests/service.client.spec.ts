@@ -71,7 +71,7 @@ async function bench(opts: BenchOptions = {}) {
   const ctx = new Context()
   const registered = new Map<string, InputTriggerSource>()
   const listCalls: Array<{ sessionId: SessionId }> = []
-  const executeCalls: Array<{ sessionId: SessionId; line: string; images: readonly SubmitAttachment[] }> = []
+  const executeCalls: Array<{ sessionId: SessionId; line: string; images: readonly SubmitAttachment[]; signal?: AbortSignal }> = []
   // The service reads the generated commands Remote, which delivers the
   // carrier's outcome, so a programmed failure answers the error branch.
   const commandsRemote = {
@@ -84,8 +84,8 @@ async function bench(opts: BenchOptions = {}) {
         return value.commands
       })
     },
-    execute: async (sessionId: SessionId, line: string, images: readonly SubmitAttachment[] = []) => {
-      executeCalls.push({ sessionId, line, images })
+    execute: async (sessionId: SessionId, line: string, images: readonly SubmitAttachment[] = [], signal?: AbortSignal) => {
+      executeCalls.push({ sessionId, line, images, ...signal === undefined ? {} : { signal } })
       return await carried(async () => {
         const fallback = (): Promise<ExecuteValue> => Promise.resolve({ matched: true })
         const value = await (opts.execute ?? fallback)({ sessionId, line })
@@ -158,12 +158,14 @@ async function bench(opts: BenchOptions = {}) {
   if (!(command instanceof CommandUiRuntime)) throw new Error('command provider not mounted')
   const source = registered.get('/ command')
   if (source === undefined) throw new Error('command source not registered')
+  const bang = registered.get('! command-bang')
+  if (bang === undefined) throw new Error('bang command source not registered')
   /** Warm one session's catalog through the source's own candidate pull. */
   const warm = async (session: ClientSessionContext) => {
     await source.candidates(session, { query: '', position: 'leading', drilled: false, signal: new AbortController().signal })
   }
   return {
-    ctx, fiber, command, source, mint, warm, listCalls, executeCalls, executions, registered, notices, focuses, remote,
+    ctx, fiber, command, source, bang, mint, warm, listCalls, executeCalls, executions, registered, notices, focuses, remote,
     removeSessions, removeConversation, sessions,
   }
 }
@@ -212,7 +214,19 @@ describe('registration', () => {
     expect(typeof source.matchSpace).toBe('function')
     expect(typeof source.matchEnter).toBe('function')
     expect(typeof source.warm).toBe('function')
-    expect([...registered.keys()]).toEqual(['/ command'])
+    expect([...registered.keys()]).toEqual(['/ command', '! command-bang'])
+    await fiber.dispose()
+    expect(registered.size).toBe(0)
+  })
+
+  it('registers an Enter-only ! source without a candidate menu and removes it on disposal', async () => {
+    const { bang, registered, fiber } = await bench()
+    expect(await bang.candidates(proj('s1'), req(''))).toEqual([])
+    expect(bang.onPick).toBeTypeOf('function')
+    expect(bang.matchEnter).toBeTypeOf('function')
+    expect(bang.matchSpace).toBeUndefined()
+    expect(bang.matchClaim).toBeUndefined()
+    expect(registered.has('! command-bang')).toBe(true)
     await fiber.dispose()
     expect(registered.size).toBe(0)
   })
@@ -1198,5 +1212,53 @@ describe('directory invalidation events', () => {
     release({ commands: S2_CMDS })
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(source.matchSpace!(proj('s2'), '/attach')).not.toBeUndefined()
+  })
+})
+
+describe('! command admission', () => {
+  it('forwards the composer attempt signal to the Host command RPC', async () => {
+    const { ctx, bang, executeCalls } = await bench()
+    const controller = new AbortController()
+    const outcome = await bang.matchEnter!(proj('s1'), '! sleep 30', controller.signal, { attachments: 0 })
+    if (outcome === undefined || outcome === 'handled' || !('claim' in outcome)) throw new Error('bang input was not claimed')
+    const pending = outcome.claim.submit('sleep 30', ctx, [])
+    await vi.waitFor(() => { expect(executeCalls).toHaveLength(1) })
+    expect(executeCalls[0]!.signal).toBe(controller.signal)
+    controller.abort()
+    await pending
+  })
+
+  it('claims ! <command> and submits /bash through the existing no-model command path', async () => {
+    const { ctx, bang, executeCalls, executions } = await bench()
+    const outcome = await bang.matchEnter!(proj('s1'), '! printf hello', new AbortController().signal, { attachments: 0 })
+    if (outcome === undefined || outcome === 'handled' || !('claim' in outcome)) throw new Error('bang input was not claimed')
+    expect(outcome.claim).toMatchObject({ name: 'bash', token: '! ', hint: '<command>' })
+    await expect(outcome.claim.submit('printf hello', ctx, [])).resolves.toEqual({ kind: 'success' })
+    expect(executeCalls).toEqual([{ sessionId: sid('s1'), line: '/bash printf hello', images: [], signal: expect.any(AbortSignal) }])
+    expect(executions).toEqual([{ sessionId: sid('s1'), name: 'bash', result: { kind: 'success' } }])
+  })
+
+  it('maps a bare ! to /bash usage and preserves multiline command input', async () => {
+    const { ctx, bang, executeCalls } = await bench()
+    const bare = await bang.matchEnter!(proj('s1'), '!', new AbortController().signal, { attachments: 0 })
+    if (bare === undefined || bare === 'handled' || !('claim' in bare)) throw new Error('bare bang input was not claimed')
+    await bare.claim.submit('', ctx, [])
+    const multiline = await bang.matchEnter!(proj('s1'), '! printf one\nprintf two', new AbortController().signal, { attachments: 0 })
+    if (multiline === undefined || multiline === 'handled' || !('claim' in multiline)) throw new Error('multiline bang input was not claimed')
+    await multiline.claim.submit('printf one\nprintf two', ctx, [])
+    expect(executeCalls.map(call => call.line)).toEqual(['/bash ', '/bash printf one\nprintf two'])
+  })
+
+  it('leaves !command prose to the ordinary model sink', async () => {
+    const { bang } = await bench()
+    await expect(bang.matchEnter!(proj('s1'), '!hello', new AbortController().signal, { attachments: 0 })).resolves.toBeUndefined()
+    await expect(bang.matchEnter!(proj('s1'), '!hello', new AbortController().signal, { attachments: 1 })).resolves.toBeUndefined()
+  })
+
+  it('refuses attachments on a valid shell command without consuming it', async () => {
+    const { bang, executeCalls } = await bench()
+    await expect(bang.matchEnter!(proj('s1'), '! pwd', new AbortController().signal, { attachments: 1 }))
+      .rejects.toThrow('command:notice.attachmentsUnsupported{"command":"bash"}')
+    expect(executeCalls).toEqual([])
   })
 })

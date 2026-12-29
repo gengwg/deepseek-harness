@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Client plugins can suggest commands after `/` and references after `@`. The source that supplied a candidate handles its selection. To display the suggestions in the composer, mount [ui-input-trigger](../ui-input-trigger/README.md) as well.
+Client plugins can suggest commands after `/` and references after `@`, or adjudicate leading `!` lines on Enter without opening a menu. The source that supplied a candidate handles its selection. To display the suggestions in the composer, mount [ui-input-trigger](../ui-input-trigger/README.md) as well.
 
 ## Table of Contents
 
@@ -26,6 +26,8 @@ Client plugins can suggest commands after `/` and references after `@`. The sour
 ## Use this package
 
 Inject `inputTriggers` and register an [input source](src/types.ts) with `ctx.effect(() => ctx.inputTriggers.registerSource(source))`. Each trigger and source name pair must be unique. Disposing the registration removes its candidates from open menus.
+
+An Enter-only `!` source implements `matchEnter` and returns no candidates. Trigger detection and suggestion menus remain limited to `/` and `@`; `!` changes only submission adjudication.
 
 For live results, call `request.refreshAfter(delayMs)` during a candidate lookup. The controller schedules the next lookup for that source after the current request finishes. Removing a source cancels its lookup and scheduled refresh independently. Changing the query or closing the menu, including when all groups return no items, cancels them for every source. A stable candidate `value` keeps the same item highlighted across reordering. If the highlighted item stays in place, refreshing the list preserves the user's scroll position.
 

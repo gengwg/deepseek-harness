@@ -478,6 +478,7 @@ export class InputTriggerController {
     const rolls = new Map<TriggerChar, readonly string[]>()
     for (const src of this.deps.roster.all()) {
       if (src.lexicon === undefined) continue
+      if (src.trigger === '!') continue
       let names: readonly string[] | undefined
       try {
         names = src.lexicon(projection)

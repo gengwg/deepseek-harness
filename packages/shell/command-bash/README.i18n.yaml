@@ -1,0 +1,49 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/shell/command-bash/README.md
+/:
+  en: c15cddaf9d0f0e7d
+  zh: 0ee774dd19e02c73
+/deepseek-ai-dsh-command-bash:
+  en: 434161d3cb94f921
+  zh: a232ae5c6e84d7f5
+/deepseek-ai-dsh-command-bash/summary:
+  en: 41f858014c9cd3c1
+  zh: d47298127972b9f5
+/deepseek-ai-dsh-command-bash/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-command-bash/use-this-package:
+  en: a4a5c2fb078ce4e6
+  zh: d3ce9469794e9b6e
+/deepseek-ai-dsh-command-bash/use-this-package/input-and-output:
+  en: 7ff19d529ac68388
+  zh: 9b2f3a560fc0c7f4
+/deepseek-ai-dsh-command-bash/use-this-package/configuration:
+  en: 63e2f15b3e403be7
+  zh: da0357cfca442e74
+/deepseek-ai-dsh-command-bash/use-this-package/custom-composition:
+  en: 5760c5f8bacaf8b8
+  zh: db9741b996b3edee
+/deepseek-ai-dsh-command-bash/understand-the-implementation:
+  en: 9c1d51827222830a
+  zh: dc407d894e3fb2bf
+/deepseek-ai-dsh-command-bash/understand-the-implementation/source-map:
+  en: e4c2d2dc20378c98
+  zh: 94e2d74a1574b31d
+/deepseek-ai-dsh-command-bash/further-exploration:
+  en: ddcaf1d7210456e1
+  zh: a0872447cebe484a
+/deepseek-ai-dsh-command-bash/model-experience:
+  en: 0e90dd79058cdf83
+  zh: e7baaad8c6747dd1
+/deepseek-ai-dsh-command-bash/model-experience/kv-cache-effect:
+  en: fb26bf7a862f2786
+  zh: 633e4fe95cc5700a
+/deepseek-ai-dsh-command-bash/known-limitations-and-deferred-work:
+  en: 49609ba69af939ef
+  zh: 4f451c82e8a5bebc
+/deepseek-ai-dsh-command-bash/known-limitations-and-deferred-work/dev-note:
+  en: 0a1253c6f7b5e8b9
+  zh: 9f56528562c7c914

@@ -880,7 +880,7 @@ export class SessionInputShell implements SessionInput {
   private adjudicate(attempt: SubmitAttempt, draft: string): void {
     const inputTriggers = this.deps.inputTriggers?.()
     if (inputTriggers === undefined) {
-      // No pipeline mounted: the '/' line is an ordinary message.
+      // No pipeline mounted: a '/' or '!' line is an ordinary message.
       this.dispatchRun(({ type: 'adjudicated', attempt, outcome: undefined }))
       return
     }
