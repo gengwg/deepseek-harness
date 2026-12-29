@@ -139,8 +139,11 @@ export interface ClientSessionContext {
   readonly sessionId: SessionId
 }
 
-/** Trigger character a source binds to. */
+/** Trigger character a menu source binds to. */
 export type TriggerChar = '/' | '@'
+
+/** Leading character a source can adjudicate on Enter. `!` never opens a menu. */
+export type SubmissionTriggerChar = TriggerChar | '!'
 
 /** Where the trigger token sits in the draft: leading (trimmed draft starts with it) or inline. */
 export type TriggerPosition = 'leading' | 'inline'
@@ -270,7 +273,7 @@ export interface ReferenceCodec {
  * from hot state, while enter may await the source's own warmup.
  */
 export interface InputTriggerSource {
-  readonly trigger: TriggerChar
+  readonly trigger: SubmissionTriggerChar
   /** Menu group label; unique per trigger — duplicate registration throws. */
   readonly name: string
   /** Menu group display order (lower = higher in the list; default 0). */

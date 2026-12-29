@@ -3,20 +3,20 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/shell/README.md
 /:
-  en: d6cefb5c7640e7e6
-  zh: 55d41fa2f53300e6
+  en: ef55a070eae205b9
+  zh: f3ac37a6b5f786b0
 /shell-bash-capability-family:
   en: 712a3d4fac6a470d
   zh: bd628a49105b1532
 /shell-bash-capability-family/summary:
-  en: d1a8ea04bb48ab49
-  zh: 14e06126bf109289
+  en: 1ab1bc3240455efd
+  zh: 5bbf65ce811d1b77
 /shell-bash-capability-family/table-of-contents:
   en: 1eb35b015a6c423f
   zh: a8a3dceee2c9e943
 /shell-bash-capability-family/packages:
-  en: e37d8906d04f2bc5
-  zh: e6a672011f17fe73
+  en: a639b3ddd3d55f83
+  zh: 41bfb408823a4e35
 /shell-bash-capability-family/related-documentation:
   en: afe5d0c108398796
   zh: 07912a7804b7d19f

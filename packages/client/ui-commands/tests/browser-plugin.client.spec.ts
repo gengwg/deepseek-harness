@@ -71,7 +71,7 @@ describe('apply', () => {
     const contract: CommandUiContract = command!
     expect(typeof contract.register).toBe('function')
     expect(typeof contract.popupFor).toBe('function')
-    expect([...sources.keys()]).toEqual(['/ command'])
+    expect([...sources.keys()]).toEqual(['/ command', '! command-bang'])
     expect(slots.entries('conversation.input.overlay').map(entry => entry.options.id)).toEqual(['command-popup'])
     await fiber.dispose()
     expect(ctx.get('commandUi')).toBeUndefined()

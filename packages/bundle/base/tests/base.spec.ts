@@ -91,6 +91,7 @@ describe('dsh-base bundle', () => {
     // every host.
     for (const [id, win32, linux] of [
       ['bash-sandbox', true, false],
+      ['command-bash', true, false],
       ['tool-bash', true, false],
       ['pwsh-sandbox', false, true],
       ['tool-pwsh', false, true],

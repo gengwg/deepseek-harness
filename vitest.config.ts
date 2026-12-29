@@ -31,6 +31,7 @@ const windowsUnsupportedPackages = process.platform === 'win32'
       // packages/shell/shell — the Service Definition package — running on Windows.
       'packages/shell/bash-local',
       'packages/shell/bash-sandbox',
+      'packages/shell/command-bash',
       'packages/shell/tool-bash',
       'packages/experimental/hook-protocol',
       'packages/experimental/hooks-claude-code',

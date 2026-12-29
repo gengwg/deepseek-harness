@@ -86,6 +86,13 @@ export class CommandUiRuntime extends CommandUi {
       matchEnter: (session, line, signal, envelope) => this.matchEnter(session, line, signal, envelope),
       warm: (session) => { this.directory.warm(session.sessionId) },
     }), 'command: slash source')
+    ctx.effect(() => inputTriggers.registerSource({
+      trigger: '!',
+      name: 'command-bang',
+      candidates: () => Promise.resolve([]),
+      onPick: () => undefined,
+      matchEnter: (session, line, signal, envelope) => this.matchBangEnter(session, line, signal, envelope),
+    }), 'command: bang source')
     ctx.remote.$on('commands/change', () => { this.directory.invalidateAll() })
     // A preset switch changes which commands one session's agent resolves and
     // registers nothing globally. Drop that key's old composition before
@@ -282,6 +289,27 @@ export class CommandUiRuntime extends CommandUi {
     return 'handled'
   }
 
+  /** Claim an explicit local shell command; !command without whitespace remains ordinary prose. */
+  private async matchBangEnter(
+    session: ClientSessionContext,
+    line: string,
+    signal: AbortSignal,
+    envelope: SubmitEnvelope,
+  ): Promise<PickOutcome> {
+    if (line !== '!' && !line.startsWith('! ') && !line.startsWith('!\n') && !line.startsWith('!\t') && !line.startsWith('!\r')) {
+      return undefined
+    }
+    if (envelope.attachments > 0) throw new Error(this.t('notice.attachmentsUnsupported', { command: 'bash' }))
+    return {
+      claim: {
+        name: 'bash',
+        token: '! ',
+        hint: '<command>',
+        submit: args => this.execute(session, `/bash ${args}`, [], signal),
+      },
+    }
+  }
+
   /**
    * Invoke one contribution or decoration (menu pick / bare enter): open the
    * session's popup, or consume the token and run the action.
@@ -331,8 +359,9 @@ export class CommandUiRuntime extends CommandUi {
     session: ClientSessionContext,
     line: string,
     attachments: readonly SubmitAttachment[] = [],
+    signal?: AbortSignal,
   ): Promise<SubmitOutcome> {
-    const result = await this.ctx.remote.commands.execute(session.sessionId, line, attachments)
+    const result = await this.ctx.remote.commands.execute(session.sessionId, line, attachments, signal)
     if (!result.ok) throw new Error(`command.execute failed: ${result.error.code}: ${result.error.message}`)
     if (result.value === undefined) return { kind: 'error', text: `unknown or malformed command: ${line}` }
     this.notifyExecuted(session.sessionId, submittedCommandName(line), result.value.result)

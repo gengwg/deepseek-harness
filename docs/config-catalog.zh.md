@@ -1025,6 +1025,29 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-client-ui-trajectory -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-command-bash -->
+<a id="deepseek-aidsh-command-bash"></a>
+
+## `@deepseek-ai/dsh-command-bash`
+
+- `inject`: `commands` · `subprocess` · `workingDirectory`
+- `source`: [`packages/shell/command-bash/src/index.ts`](../packages/shell/command-bash/src/index.ts)
+
+```ts config-catalog
+/** Configuration for direct user-invoked Bash execution. */
+export interface Config {
+  /** Maximum command runtime in milliseconds. */
+  timeoutMs: number
+  /** Per-stream in-memory output cap in bytes. */
+  maxOutputBytes: number
+  /** Per-stream complete-output spill cap in bytes. */
+  maxSpillBytes: number
+  /** Grace period for managed termination and inherited pipes. */
+  graceMs: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-command-bash -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-compaction-basic -->
 <a id="deepseek-aidsh-compaction-basic"></a>
 

@@ -119,6 +119,15 @@ describe('submit-machine: plain × enter', () => {
     expect(m.state.phase).toBe('adjudicating')
   })
 
+  it('leading "!" enters adjudicating with the original draft snapshot', () => {
+    const m = new SubmitMachine()
+    const fx = m.dispatch({ type: 'enter', mode: 'queue', draft: '! printf hello', occurrences: [], quotes: [], attachmentIds: [] })
+    const adjudicate = effectAt(fx, 0, 'adjudicate')
+    expect(adjudicate.draft).toBe('! printf hello')
+    expect(adjudicate.attempt.draftSnapshot).toBe('! printf hello')
+    expect(m.state.phase).toBe('adjudicating')
+  })
+
   it('leading is judged after trim including newlines', () => {
     const m = new SubmitMachine()
     const fx = m.dispatch({ type: 'enter', mode: 'queue', draft: ' \n /goal x', occurrences: [], quotes: [], attachmentIds: [] })
@@ -133,6 +142,13 @@ describe('submit-machine: plain × enter', () => {
 })
 
 describe('submit-machine: adjudication outcomes', () => {
+  it('an unmatched !hello line falls through to the ordinary model sink', () => {
+    const m = new SubmitMachine()
+    const attempt = enterAdjudicating(m, '!hello')
+    const fx = m.dispatch({ type: 'adjudicated', attempt, outcome: undefined })
+    expect(effectAt(fx, 0, 'default-sink').draft).toBe('!hello')
+  })
+
   it('{claim} moves to submitting; args split on the first whitespace, newlines kept', () => {
     const m = new SubmitMachine()
     const attempt = enterAdjudicating(m, '/goal write x\nand y')
